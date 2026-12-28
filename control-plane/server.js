@@ -201,6 +201,88 @@ function extractOutline(content) {
   }
   return outline;
 }
+// --- Phase 3: Dependency Graph, Diff Impact & Progressive Tool Discovery ---
+const CODE_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.php', '.py', '.go', '.rs']);
+
+function extractImports(content, ext) {
+  const deps = new Set();
+  const patterns = [];
+
+  if (['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx'].includes(ext)) {
+    patterns.push(
+      /\bimport\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/g,
+      /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
+      /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g
+    );
+  } else if (ext === '.php') {
+    patterns.push(
+      /\b(?:require|require_once|include|include_once)\s*\(?\s*['"]([^'"]+)['"]\s*\)?/g,
+      /^\s*use\s+([A-Za-z0-9_\\]+)\s*;/gm
+    );
+  } else if (ext === '.py') {
+    patterns.push(
+      /^\s*from\s+([A-Za-z0-9_.]+)\s+import\b/gm,
+      /^\s*import\s+([A-Za-z0-9_.]+)/gm
+    );
+  } else {
+    patterns.push(/\bimport\s+['"]([^'"]+)['"]/g);
+  }
+
+  for (const re of patterns) {
+    let m;
+    while ((m = re.exec(content)) !== null) {
+      if (m[1]) deps.add(m[1].trim());
+    }
+  }
+  return [...deps];
+}
+
+async function buildDependencyGraph(baseDir, { maxFiles = 200 } = {}) {
+  const graph = {};
+  const reverse = {};
+  let fileCount = 0;
+
+  async function walk(dir) {
+    if (fileCount >= maxFiles) return;
+    let entries;
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (fileCount >= maxFiles) break;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (IGNORE_DIRS.has(entry.name)) continue;
+        await walk(full);
+      } else {
+        const ext = path.extname(entry.name).toLowerCase();
+        if (!CODE_EXTS.has(ext)) continue;
+        let content;
+        try {
+          const stat = await fs.stat(full);
+          if (stat.size > 512 * 1024) continue;
+          content = await fs.readFile(full, 'utf8');
+        } catch {
+          continue;
+        }
+        if (content.includes('\0')) continue;
+        fileCount++;
+        const rel = path.relative(baseDir, full);
+        const imports = extractImports(content, ext);
+        graph[rel] = imports;
+        for (const dep of imports) {
+          if (!reverse[dep]) reverse[dep] = [];
+          reverse[dep].push(rel);
+        }
+      }
+    }
+  }
+
+  await walk(baseDir);
+  return { fileCount, truncated: fileCount >= maxFiles, graph, reverse };
+}
 
 // --- Auth & Helpers ---
 function auth(req, res, next) {
@@ -332,6 +414,69 @@ async function runTool(name, args = {}) {
       };
     }
 
+case 'get_dependency_graph': {
+      const { base } = resolveSafePath(args.project_id, '.');
+      const maxFiles = Math.min(Math.max(Number(args.max_files || 200), 10), 500);
+      const { fileCount, truncated, graph } = await buildDependencyGraph(base, { maxFiles });
+      return {
+        project_id: args.project_id,
+        files_scanned: fileCount,
+        truncated,
+        dependencies: graph,
+      };
+    }
+
+    case 'get_diff_impact': {
+      const { base } = resolveSafePath(args.project_id, '.');
+      let changedFiles = [];
+      try {
+        const { stdout: statusOut } = await execFileAsync('git', ['status', '--porcelain'], { cwd: base });
+        const fromStatus = statusOut
+          .split(/\r?\n/)
+          .map((l) => l.trim().slice(2).trim())
+          .filter(Boolean);
+        changedFiles = [...new Set(fromStatus)];
+      } catch {
+        changedFiles = [];
+      }
+
+      if (!changedFiles.length) {
+        return { project_id: args.project_id, changed_files: [], impacted_files: [], message: 'No uncommitted changes detected.' };
+      }
+
+      const { reverse } = await buildDependencyGraph(base, { maxFiles: 200 });
+      const impacted = new Set();
+
+      for (const file of changedFiles) {
+        const baseNameNoExt = path.basename(file, path.extname(file));
+        for (const [depKey, dependents] of Object.entries(reverse)) {
+          if (depKey.includes(baseNameNoExt) || depKey.includes(file)) {
+            for (const d of dependents) {
+              if (!changedFiles.includes(d)) impacted.add(d);
+            }
+          }
+        }
+      }
+
+      return {
+        project_id: args.project_id,
+        changed_files: changedFiles,
+        impacted_files: [...impacted],
+      };
+    }
+
+    case 'inspect_tool': {
+      const toolName = String(args.tool_name || '').trim();
+      if (!toolName) {
+        return {
+          tools: TOOL_DEFS.map((t) => ({ name: t.name, description: t.description })),
+        };
+      }
+      const found = TOOL_DEFS.find((t) => t.name === toolName);
+      if (!found) throw new Error(`Tool not found: ${toolName}`);
+      return found;
+    }
+	
     case 'get_file_outline': {
       const { target } = resolveSafePath(args.project_id, args.path);
       const content = await fs.readFile(target, 'utf8');
@@ -595,6 +740,39 @@ const TOOL_DEFS = [
       required: ['project_id'],
     },
   },
+  {
+    name: 'get_dependency_graph',
+    description: 'Extract import/require/use dependency graph across project files',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string' },
+        max_files: { type: 'number', description: 'Max files to scan (default 200, max 500)' },
+      },
+      required: ['project_id'],
+    },
+  },
+  {
+    name: 'get_diff_impact',
+    description: 'Analyze uncommitted git changes and find impacted dependent files (blast radius)',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string' },
+      },
+      required: ['project_id'],
+    },
+  },
+  {
+    name: 'inspect_tool',
+    description: 'Inspect full inputSchema of a specific MCP tool (or list compact tool summaries)',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tool_name: { type: 'string', description: 'Optional tool name to inspect' },
+      },
+    },
+  },
 ];
 
 // --- HTTP Routes ---
@@ -620,7 +798,7 @@ app.post('/mcp', auth, async (req, res) => {
         id,
         result: {
           protocolVersion: '2024-11-05',
-          serverInfo: { name: 'ai-dev-sandbox', version: '1.2.0' },
+          serverInfo: { name: 'ai-dev-sandbox', version: '1.3.0' },
           capabilities: { tools: {} },
         },
       });
