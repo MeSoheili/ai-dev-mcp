@@ -1,5 +1,6 @@
 import express from 'express';
 import fs from 'fs/promises';
+import { lstatSync, realpathSync } from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import v8 from 'v8';
@@ -12,7 +13,7 @@ import { fileURLToPath } from 'url';
 
 const execFileAsync = promisify(execFile);
 
-const SERVER_VERSION = '1.8.0';
+const SERVER_VERSION = '1.9.0';
 const PORT = Number(process.env.PORT || 3000);
 const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || 'https://api.jkey.ir').replace(/\/+$/, '');
 const OAUTH_CLIENT_ID = process.env.OAUTH_CLIENT_ID || 'ai-dev-sandbox';
@@ -56,8 +57,6 @@ export async function ensureNetwork() {
   }
 }
 
-const jsonLines = (text) => text.trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
-
 async function setProjectPort(projectId, port) {
   const db = await loadDb();
   const project = db.projects.find((p) => p.id === projectId);
@@ -68,6 +67,30 @@ async function setProjectPort(projectId, port) {
 }
 
 const removeService = (id) => docker(['rm', '-f', serviceName(id)]).catch(() => {});
+
+export function summarizeResponse(res, body, args = {}) {
+  const mode = args.mode || 'summary';
+  const max = Math.min(Math.max(Number(args.max_chars) || 300, 1), 4000);
+  const out = {
+    status: res.statusCode,
+    type: res.headers['content-type'],
+    ...(res.headers.location && { location: res.headers.location }),
+    ...(args.contains && { found: body.includes(args.contains) }),
+  };
+  if (mode === 'summary') {
+    const text = body
+      .replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    out.text = redactSecrets(text).slice(0, max);
+  } else if (mode === 'raw') {
+    out.body = redactSecrets(body).slice(0, max);
+  } else if (mode === 'headers') {
+    out.headers = res.headers;
+  }
+  return out;
+}
 
 async function runServiceTool(name, args) {
   if (name === 'server_monitor') {
@@ -82,8 +105,8 @@ async function runServiceTool(name, args) {
         disk_free_gb: Math.round((disk.bavail * disk.bsize) / 1e9),
       };
     }
-    if (view === 'containers') return { containers: jsonLines((await docker(['ps', '-a', '--format', '{{json .}}'])).stdout) };
-    if (view === 'stats') return { stats: jsonLines((await docker(['stats', '--no-stream', '--format', '{{json .}}'])).stdout) };
+    if (view === 'containers') return { containers: (await docker(['ps', '-a', '--format', '{{.Names}} | {{.State}} | {{.Status}}'])).stdout.trim() };
+    if (view === 'stats') return { stats: (await docker(['stats', '--no-stream', '--format', '{{.Name}} | cpu {{.CPUPerc}} | mem {{.MemUsage}}'])).stdout.trim() };
     if (view === 'docker_disk') return { output: (await docker(['system', 'df'])).stdout };
     if (view === 'container_logs') {
       const container = assertSafeGitRef(args.container, 'container');
@@ -147,8 +170,9 @@ async function runServiceTool(name, args) {
   return new Promise((resolve, reject) => {
     const req = http.get({ host: cname, port, path: urlPath, headers: { host: 'localhost' }, timeout: 10000 }, (res) => {
       let body = '';
-      res.on('data', (c) => { if (body.length < 4000) body += c; });
-      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: redactSecrets(body.slice(0, 4000)) }));
+      res.setEncoding('utf8');
+      res.on('data', (c) => { if (body.length < 200_000) body += c; });
+      res.on('end', () => resolve(summarizeResponse(res, body, args)));
     });
     req.on('timeout', () => req.destroy(new Error('Request timed out')));
     req.on('error', reject);
@@ -221,7 +245,7 @@ export function redactSecrets(text) {
   return out;
 }
 
-export function compressOutput(text, { raw = false, headLines = 40, tailLines = 60 } = {}) {
+export function compressOutput(text, { raw = false, headLines = 40, tailLines = 60, maxChars = 6000 } = {}) {
   const safe = redactSecrets(text || '');
   if (raw) return safe;
 
@@ -244,16 +268,24 @@ export function compressOutput(text, { raw = false, headLines = 40, tailLines = 
   }
   if (count > 1) deduped.push(`  ... (previous line repeated ${count}x)`);
 
+  // Cap characters too, so a single huge line cannot get through
+  const capChars = (out) => {
+    if (out.length <= maxChars) return out;
+    const head = Math.floor(maxChars * 0.3);
+    const tail = maxChars - head;
+    return `${out.slice(0, head)}\n... [${out.length - maxChars} chars omitted, pass raw:true] ...\n${out.slice(-tail)}`;
+  };
+
   // Truncate middle if too long
   const maxLines = headLines + tailLines + 5;
-  if (deduped.length <= maxLines) return deduped.join('\n');
+  if (deduped.length <= maxLines) return capChars(deduped.join('\n'));
 
   const omitted = deduped.length - headLines - tailLines;
-  return [
+  return capChars([
     ...deduped.slice(0, headLines),
     `\n... [${omitted} lines omitted for token optimization — pass raw:true to see full output] ...\n`,
     ...deduped.slice(-tailLines),
-  ].join('\n');
+  ].join('\n'));
 }
 
 // --- Phase 2: Project Map, Search & File Outline (Language-Agnostic) ---
@@ -323,6 +355,7 @@ export async function searchInProject(
   for (const entry of entries) {
     if (results.length >= maxResults) break;
     const full = path.join(dir, entry.name);
+    if (entry.isSymbolicLink()) continue;
     if (entry.isDirectory()) {
       if (IGNORE_DIRS.has(entry.name)) continue;
       await searchInProject(full, baseDir, query, { maxResults, results, caseSensitive });
@@ -489,6 +522,7 @@ export async function buildDependencyGraph(baseDir, { maxFiles = 200, projectId 
     }
     for (const entry of entries) {
       if (fileCount >= maxFiles) break;
+      if (entry.isSymbolicLink()) continue;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         if (IGNORE_DIRS.has(entry.name)) continue;
@@ -613,11 +647,31 @@ function assertSafeGitRef(ref, label = 'ref') {
   return val;
 }
 
-function buildGitAuthArgs(token) {
-  const tok = String(token || '').trim();
-  if (!tok) return [];
-  const basic = Buffer.from(`x-access-token:${tok}`).toString('base64');
-  return ['-c', `http.extraHeader=AUTHORIZATION: basic ${basic}`];
+// Git runs inside a throwaway sandbox: hooks, filters and .git/config are project-controlled
+// and must never execute in the control plane (which holds the Docker socket).
+async function sandboxGit(projectId, gitArgs, { token = '', network = false } = {}) {
+  resolveSafePath(projectId, '.');
+  const env = { ...process.env };
+  const envArgs = ['-e', 'HOME=/tmp', '-e', 'GIT_TERMINAL_PROMPT=0'];
+  if (token) {
+    // Passed by name only, so the token never shows up in the process list.
+    env.GIT_CONFIG_COUNT = '1';
+    env.GIT_CONFIG_KEY_0 = 'http.https://github.com/.extraHeader';
+    env.GIT_CONFIG_VALUE_0 = `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString('base64')}`;
+    envArgs.push('-e', 'GIT_CONFIG_COUNT', '-e', 'GIT_CONFIG_KEY_0', '-e', 'GIT_CONFIG_VALUE_0');
+  }
+  if (network) await ensureNetwork();
+  return execFileAsync('docker', [
+    'run', '--rm', `--network=${network ? SANDBOX_NETWORK : 'none'}`,
+    '--memory=512m', '--cpus=1', '--pids-limit=128', '--security-opt', 'no-new-privileges',
+    ...envArgs,
+    '-v', `${path.join(HOST_WORKSPACES_DIR, projectId)}:/workspace`, '-w', '/workspace',
+    SANDBOX_IMAGE, 'git',
+    '-c', 'safe.directory=/workspace',
+    ...(token ? ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'credential.helper=',
+      '-c', 'http.sslVerify=true', '-c', 'http.proxy='] : []),
+    ...gitArgs,
+  ], { env, timeout: 60000, maxBuffer: 2 * 1024 * 1024 });
 }
 
 // --- Phase 6.1: Dynamic Encrypted Credential Vault (AES-256-GCM) ---
@@ -786,6 +840,32 @@ async function saveDb(db) {
   await fs.rename(tmp, PROJECTS_DB);
 }
 
+// Follow symlinks: the deepest existing part of the path must stay inside the project.
+// A dangling link makes realpathSync throw, which also blocks writes through it.
+function assertNoSymlinkEscape(base, target) {
+  let current = target;
+  while (current !== base) {
+    try {
+      lstatSync(current);
+      break;
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      current = path.dirname(current);
+    }
+  }
+  if (current === base) return;
+  const realBase = realpathSync(base);
+  let real;
+  try {
+    real = realpathSync(current);
+  } catch {
+    throw new Error('Path traversal blocked (broken symlink)');
+  }
+  if (real !== realBase && !real.startsWith(realBase + path.sep)) {
+    throw new Error('Path traversal blocked (symlink)');
+  }
+}
+
 export function resolveSafePath(projectId, relPath = '.') {
   if (!projectId || !/^[a-zA-Z0-9_-]{4,64}$/.test(String(projectId))) {
     throw new Error('Invalid project_id');
@@ -796,6 +876,7 @@ export function resolveSafePath(projectId, relPath = '.') {
   if (target !== base && !target.startsWith(base + path.sep)) {
     throw new Error('Path traversal blocked');
   }
+  assertNoSymlinkEscape(base, target);
   return { base, target };
 }
 
@@ -921,7 +1002,12 @@ export async function runTool(name, args = {}) {
         cache_hits: cacheHits,
         cache_source: cacheSource,
         truncated,
-        dependencies: graph,
+        dependencies: Object.fromEntries(
+          Object.entries(graph)
+            .filter(([file]) => !args.path || file.startsWith(args.path))
+            .map(([file, deps]) => [file, args.local_only ? deps.filter((d) => /^(\.|@\/)/.test(d)) : deps])
+            .filter(([, deps]) => deps.length)
+        ),
       };
     }
 
@@ -929,7 +1015,7 @@ export async function runTool(name, args = {}) {
       const { base } = resolveSafePath(args.project_id, '.');
       let changedFiles = [];
       try {
-        const { stdout: statusOut } = await execFileAsync('git', ['status', '--porcelain'], { cwd: base });
+        const { stdout: statusOut } = await sandboxGit(args.project_id, ['status', '--porcelain']);
         changedFiles = parseGitStatusPorcelain(statusOut);
       } catch {
         changedFiles = [];
@@ -1033,11 +1119,8 @@ export async function runTool(name, args = {}) {
 
       let commitsRaw = '';
       try {
-        const { stdout } = await execFileAsync(
-          'git',
-          ['log', ...rangeArgs, '--pretty=format:%h|%s'],
-          { cwd: base }
-        );
+        if (sinceTag) assertSafeGitRef(sinceTag, 'tag');
+        const { stdout } = await sandboxGit(args.project_id, ['log', ...rangeArgs, '--pretty=format:%h|%s']);
         commitsRaw = stdout.trim();
       } catch (err) {
         return {
@@ -1087,7 +1170,7 @@ export async function runTool(name, args = {}) {
       const totalLines = lines.length;
 
       const startLine = args.start_line ? Math.max(1, Number(args.start_line)) : 1;
-      const endLine = args.end_line ? Math.min(totalLines, Number(args.end_line)) : totalLines;
+      const endLine = Math.min(totalLines, args.end_line ? Number(args.end_line) : startLine + 299);
       const slice = lines.slice(startLine - 1, endLine);
       const numbered = slice.map((l, idx) => `${startLine + idx}: ${l}`).join('\n');
 
@@ -1097,7 +1180,34 @@ export async function runTool(name, args = {}) {
         start_line: startLine,
         end_line: endLine,
         content: redactSecrets(numbered),
+        ...(endLine < totalLines && { truncated: true }),
       };
+    }
+
+    case 'read_files': {
+      const paths = Array.isArray(args.paths) ? args.paths.slice(0, 10) : [];
+      if (!paths.length) throw new Error('paths is required');
+      const files = [];
+      for (const p of paths) {
+        try {
+          files.push(await runTool('read_file', { project_id: args.project_id, path: p }));
+        } catch (err) {
+          files.push({ path: p, error: err.code || err.message });
+        }
+      }
+      return { files };
+    }
+
+    case 'write_files': {
+      const files = Array.isArray(args.files) ? args.files : [];
+      if (!files.length) throw new Error('files is required');
+      // Validate every path before writing anything
+      for (const f of files) {
+        if (!f?.path || typeof f.content !== 'string') throw new Error('Each file needs path and content');
+        resolveSafePath(args.project_id, f.path);
+      }
+      for (const f of files) await runTool('write_file', { project_id: args.project_id, ...f });
+      return { written: files.length };
     }
 
     case 'write_file': {
@@ -1115,7 +1225,15 @@ export async function runTool(name, args = {}) {
       if (typeof args.search !== 'string' || !current.includes(args.search)) {
         throw new Error('Search block not found in file');
       }
-      const updated = current.replace(args.search, String(args.replace ?? ''));
+      const matches = args.search ? current.split(args.search).length - 1 : 0;
+      if (matches !== 1 && !args.replace_all) {
+        throw new Error(`Search block matches ${matches} times; make it unique or pass replace_all`);
+      }
+      const value = String(args.replace ?? '');
+      // Function replacer keeps $&, $$ etc. literal
+      const updated = args.replace_all
+        ? current.replaceAll(args.search, () => value)
+        : current.replace(args.search, () => value);
       await fs.writeFile(target, updated, 'utf8');
       return { path: args.path, patched: true };
     }
@@ -1173,12 +1291,24 @@ export async function runTool(name, args = {}) {
     case 'get_logs': {
       const { project_id } = args;
       resolveSafePath(project_id, '.');
-      const lines = Math.min(Math.max(Number(args.lines || 50), 1), 500);
+      const lines = Math.min(Math.max(Number(args.lines || 5), 1), 20);
       const logPath = path.join(LOGS_DIR, `${project_id}.log`);
       try {
         const raw = await fs.readFile(logPath, 'utf8');
         const arr = raw.trim().split('\n').filter(Boolean).slice(-lines);
-        return { entries: arr.map((l) => JSON.parse(l)) };
+        const opts = { headLines: 10, tailLines: 30, maxChars: 1500 };
+        return {
+          entries: arr.map((l) => {
+            const e = JSON.parse(l);
+            return {
+              ts: e.ts,
+              cmd: compressOutput(e.cmd, { maxChars: 300 }),
+              exitCode: e.exitCode,
+              stdout: compressOutput(e.stdout, opts),
+              stderr: compressOutput(e.stderr, opts),
+            };
+          }),
+        };
       } catch {
         return { entries: [] };
       }
@@ -1244,16 +1374,10 @@ export async function runTool(name, args = {}) {
         (await getSecretValue('GITHUB_TOKEN', args.project_id)) ||
         process.env.GITHUB_TOKEN ||
         '';
-      const authArgs = buildGitAuthArgs(resolvedToken);
-      const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
-
       const runGit = async (gitArgs, useAuth = false) => {
-        const fullArgs = useAuth && authArgs.length ? [...authArgs, ...gitArgs] : gitArgs;
-        const { stdout, stderr } = await execFileAsync('git', fullArgs, {
-          cwd: base,
-          env: gitEnv,
-          timeout: 30000,
-          maxBuffer: 2 * 1024 * 1024,
+        const { stdout, stderr } = await sandboxGit(args.project_id, gitArgs, {
+          token: useAuth ? String(resolvedToken).trim() : '',
+          network: useAuth,
         });
         return {
           stdout: compressOutput(stdout, { raw: Boolean(args.raw) }),
@@ -1268,6 +1392,7 @@ export async function runTool(name, args = {}) {
         }
         case 'diff': {
           const diffArgs = ['diff'];
+          if (args.stat_only) diffArgs.push('--stat');
           if (args.staged) diffArgs.push('--staged');
           if (args.path) {
             resolveSafePath(args.project_id, args.path);
@@ -1589,6 +1714,8 @@ export const TOOL_DEFS = [
       properties: {
         project_id: { type: 'string' },
         max_files: { type: 'number', description: 'Max files to scan (default 200, max 500)' },
+        path: { type: 'string', description: 'Only files under this prefix' },
+        local_only: { type: 'boolean', description: 'Only local imports' },
       },
       required: ['project_id'],
     },
@@ -1653,7 +1780,7 @@ export const TOOL_DEFS = [
   },
   {
     name: 'read_file',
-    description: 'Read file content with optional line range',
+    description: 'Read file content (300 lines per call unless end_line is set)',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1663,6 +1790,30 @@ export const TOOL_DEFS = [
         end_line: { type: 'number', description: '1-based end line' },
       },
       required: ['project_id', 'path'],
+    },
+  },
+  {
+    name: 'read_files',
+    description: 'Read up to 10 files in one call',
+    inputSchema: {
+      type: 'object',
+      properties: { project_id: { type: 'string' }, paths: { type: 'array', items: { type: 'string' } } },
+      required: ['project_id', 'paths'],
+    },
+  },
+  {
+    name: 'write_files',
+    description: 'Write several files in one call',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string' },
+        files: {
+          type: 'array',
+          items: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'] },
+        },
+      },
+      required: ['project_id', 'files'],
     },
   },
   {
@@ -1688,6 +1839,7 @@ export const TOOL_DEFS = [
         path: { type: 'string' },
         search: { type: 'string' },
         replace: { type: 'string' },
+        replace_all: { type: 'boolean' },
       },
       required: ['project_id', 'path', 'search', 'replace'],
     },
@@ -1714,7 +1866,7 @@ export const TOOL_DEFS = [
       type: 'object',
       properties: {
         project_id: { type: 'string' },
-        lines: { type: 'number' },
+        lines: { type: 'number', description: 'Entries (default 5, max 20)' },
       },
       required: ['project_id'],
     },
@@ -1761,6 +1913,7 @@ export const TOOL_DEFS = [
         files: { type: 'array', items: { type: 'string' } },
         path: { type: 'string' },
         staged: { type: 'boolean' },
+        stat_only: { type: 'boolean', description: 'diff: changed files summary only' },
         message: { type: 'string' },
         tag: { type: 'string' },
         remote: { type: 'string' },
@@ -1829,7 +1982,8 @@ export const TOOL_DEFS = [
     ['service_status', 'State, exit code and restart count of the project service', {}, []],
     ['service_logs', 'Console output of the project service', { tail: { type: 'number' }, raw: { type: 'boolean' } }, []],
     ['service_stop', 'Stop and remove the project service', {}, []],
-    ['http_check', 'HTTP GET against the running service, for debugging', { path: { type: 'string' } }, []],
+    ['http_check', 'HTTP GET against the running service. Returns status and short page text by default',
+      { path: { type: 'string' }, mode: { type: 'string', enum: ['summary', 'status', 'headers', 'raw'] }, contains: { type: 'string' }, max_chars: { type: 'number' } }, []],
   ].map(([name, description, props, required]) => ({
     name,
     description,
@@ -1848,6 +2002,16 @@ export const TOOL_DEFS = [
     },
   },
 ];
+
+// TOOL_PROFILE=core advertises only everyday tools (all tools stay callable).
+const CORE_TOOLS = new Set([
+  'create_project', 'list_projects', 'read_file', 'read_files', 'write_file', 'write_files', 'patch_file',
+  'list_files', 'search_code', 'exec_ephemeral', 'service_start', 'service_logs', 'http_check',
+  'domain_manage', 'git_op', 'inspect_tool',
+]);
+export function listedTools(profile = process.env.TOOL_PROFILE) {
+  return profile === 'core' ? TOOL_DEFS.filter((t) => CORE_TOOLS.has(t.name)) : TOOL_DEFS;
+}
 
 // --- HTTP Routes ---
 app.get('/health', (_req, res) => res.json({ ok: true, version: SERVER_VERSION }));
@@ -2014,7 +2178,9 @@ app.get('/internal/preview/*', async (req, res) => {
     let fileToServe = target;
     try {
       const stat = await fs.stat(fileToServe);
-      if (stat.isDirectory()) fileToServe = path.join(fileToServe, 'index.html');
+      if (stat.isDirectory()) {
+        fileToServe = resolveSafePath(project.id, path.join(publishDir, reqPath, 'index.html')).target;
+      }
     } catch {
       const resolvedFallback = resolveSafePath(project.id, path.join(publishDir, 'index.html'));
       fileToServe = resolvedFallback.target;
@@ -2054,7 +2220,7 @@ app.post('/mcp', auth, rateLimitMiddleware, async (req, res) => {
       capabilities: { tools: {} },
     });
   }
-  if (method === 'tools/list') return reply({ tools: TOOL_DEFS });
+  if (method === 'tools/list') return reply({ tools: listedTools() });
   if (method === 'tools/call') {
     try {
       const data = await runTool(params?.name, params?.arguments || {});
