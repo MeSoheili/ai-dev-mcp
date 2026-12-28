@@ -11,6 +11,9 @@ const execFileAsync = promisify(execFile);
 
 const SERVER_VERSION = '1.7.0';
 const PORT = Number(process.env.PORT || 3000);
+const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || 'https://api.jkey.ir').replace(/\/+$/, '');
+const OAUTH_CLIENT_ID = process.env.OAUTH_CLIENT_ID || 'ai-dev-sandbox';
+const OAUTH_CLIENT_SECRET = process.env.OAUTH_CLIENT_SECRET || '';
 const WORKSPACES_DIR = process.env.WORKSPACES_DIR || '/workspaces';
 const HOST_WORKSPACES_DIR = process.env.HOST_WORKSPACES_DIR || '/srv/ai-dev/workspaces';
 const DATA_DIR = process.env.DATA_DIR || '/data';
@@ -31,6 +34,7 @@ const MAX_MEM_CACHE_PROJECTS = Number(process.env.MAX_MEM_CACHE_PROJECTS || 50);
 export const app = express();
 app.disable('x-powered-by');
 app.use(express.json({ limit: '5mb' }));
+app.use(express.urlencoded({ extended: false }));
 
 // CORS middleware for browser-based MCP clients (Canvas, etc.)
 app.use((req, res, next) => {
@@ -545,6 +549,19 @@ export function buildPreviewFqdn(name) {
 }
 
 // --- Auth & Safe Helpers ---
+const oauthCodes = new Map(); // code -> { redirectUri, clientId, expiresAt }
+const oauthTokens = new Map(); // token -> { clientId, expiresAt }
+
+function pruneOAuthMaps() {
+  const now = Date.now();
+  for (const [k, v] of oauthCodes.entries()) {
+    if (v.expiresAt <= now) oauthCodes.delete(k);
+  }
+  for (const [k, v] of oauthTokens.entries()) {
+    if (v.expiresAt <= now) oauthTokens.delete(k);
+  }
+}
+
 function timingSafeEqualStr(a, b) {
   const bufA = Buffer.from(String(a));
   const bufB = Buffer.from(String(b));
@@ -557,10 +574,20 @@ function auth(req, res, next) {
   if (!expected) return res.status(500).json({ error: 'API_TOKEN not configured' });
   const hdr = req.headers.authorization || '';
   const token = hdr.startsWith('Bearer ') ? hdr.slice(7).trim() : '';
-  if (!token || !timingSafeEqualStr(token, expected)) {
+  if (!token) {
     return res.status(401).json({ error: 'Unauthorized' });
   }
-  next();
+  // 1) Support static API_TOKEN
+  if (timingSafeEqualStr(token, expected)) {
+    return next();
+  }
+  // 2) Support issued OAuth 2.0 Bearer tokens
+  pruneOAuthMaps();
+  const oauthEntry = oauthTokens.get(token);
+  if (oauthEntry && oauthEntry.expiresAt > Date.now()) {
+    return next();
+  }
+  return res.status(401).json({ error: 'Unauthorized' });
 }
 
 export async function ensureDirs() {
@@ -1621,6 +1648,141 @@ export const TOOL_DEFS = [
 // --- HTTP Routes ---
 app.get('/health', (_req, res) => res.json({ ok: true, version: SERVER_VERSION }));
 
+// --- OAuth 2.0 Endpoints (ChatGPT MCP Connector Compatible) ---
+app.get('/.well-known/oauth-authorization-server', (_req, res) => {
+  res.json({
+    issuer: PUBLIC_BASE_URL,
+    authorization_endpoint: `${PUBLIC_BASE_URL}/oauth/authorize`,
+    token_endpoint: `${PUBLIC_BASE_URL}/oauth/token`,
+    response_types_supported: ['code'],
+    grant_types_supported: ['authorization_code'],
+    token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'],
+    scopes_supported: ['mcp'],
+  });
+});
+
+app.get('/oauth/authorize', (req, res) => {
+  const clientId = String(req.query.client_id || '');
+  const redirectUri = String(req.query.redirect_uri || '');
+  const state = String(req.query.state || '');
+  const responseType = String(req.query.response_type || 'code');
+
+  if (!redirectUri || responseType !== 'code') {
+    return res.status(400).send('Invalid OAuth authorize request');
+  }
+
+  const esc = (s) =>
+    String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  return res.send(`<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>اتصال OAuth به AI Dev MCP</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #020617; color: #f8fafc; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
+    .card { background: #0f172a; border: 1px solid #1e293b; border-radius: 16px; padding: 28px; width: 100%; max-width: 400px; box-shadow: 0 20px 50px rgba(0,0,0,0.4); }
+    h1 { font-size: 18px; margin: 0 0 8px; color: #10b981; }
+    p { font-size: 13px; color: #94a3b8; margin: 0 0 18px; line-height: 1.6; }
+    label { display: block; font-size: 12px; color: #cbd5e1; margin-bottom: 6px; }
+    input[type="password"] { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 10px; border: 1px solid #334155; background: #020617; color: #fff; font-family: monospace; margin-bottom: 16px; }
+    button { width: 100%; padding: 11px; border-radius: 10px; border: none; background: #10b981; color: #022c22; font-weight: 700; cursor: pointer; font-size: 14px; }
+    button:hover { background: #34d399; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>تأیید اتصال OAuth به MCP</h1>
+    <p>کلاینت <strong>${esc(clientId || 'ChatGPT')}</strong> درخواست دسترسی به ابزارهای <strong>ai-dev-sandbox</strong> را دارد.</p>
+    <form method="POST" action="/oauth/authorize">
+      <input type="hidden" name="client_id" value="${esc(clientId)}" />
+      <input type="hidden" name="redirect_uri" value="${esc(redirectUri)}" />
+      <input type="hidden" name="state" value="${esc(state)}" />
+      <label for="api_token">توکن سرور (API_TOKEN):</label>
+      <input id="api_token" name="api_token" type="password" dir="ltr" required placeholder="Enter API_TOKEN" />
+      <button type="submit">تأیید و اتصال</button>
+    </form>
+  </div>
+</body>
+</html>`);
+});
+
+app.post('/oauth/authorize', (req, res) => {
+  const clientId = String(req.body.client_id || '');
+  const redirectUri = String(req.body.redirect_uri || '');
+  const state = String(req.body.state || '');
+  const submittedToken = String(req.body.api_token || '').trim();
+  const expected = process.env.API_TOKEN || API_TOKEN;
+
+  if (!redirectUri) return res.status(400).send('Missing redirect_uri');
+  if (!expected || !submittedToken || !timingSafeEqualStr(submittedToken, expected)) {
+    return res.status(401).send('Invalid API_TOKEN. Please go back and try again.');
+  }
+
+  pruneOAuthMaps();
+  const code = `mcp_code_${crypto.randomBytes(24).toString('base64url')}`;
+  oauthCodes.set(code, {
+    clientId,
+    redirectUri,
+    expiresAt: Date.now() + 5 * 60 * 1000, // 5 minutes
+  });
+
+  const targetUrl = new URL(redirectUri);
+  targetUrl.searchParams.set('code', code);
+  if (state) targetUrl.searchParams.set('state', state);
+  return res.redirect(targetUrl.toString());
+});
+
+app.post('/oauth/token', (req, res) => {
+  pruneOAuthMaps();
+  const grantType = String(req.body.grant_type || '');
+  if (grantType !== 'authorization_code') {
+    return res.status(400).json({ error: 'unsupported_grant_type' });
+  }
+
+  const code = String(req.body.code || '').trim();
+  const redirectUri = String(req.body.redirect_uri || '').trim();
+  const record = oauthCodes.get(code);
+  if (!record || record.expiresAt <= Date.now()) {
+    return res.status(400).json({ error: 'invalid_grant' });
+  }
+  if (redirectUri && record.redirectUri && redirectUri !== record.redirectUri) {
+    return res.status(400).json({ error: 'invalid_grant' });
+  }
+
+  // Optional secret verification if configured via env
+  const expectedSecret = process.env.OAUTH_CLIENT_SECRET || OAUTH_CLIENT_SECRET;
+  if (expectedSecret) {
+    let providedSecret = String(req.body.client_secret || '');
+    const authHdr = req.headers.authorization || '';
+    if (!providedSecret && authHdr.startsWith('Basic ')) {
+      const decoded = Buffer.from(authHdr.slice(6), 'base64').toString('utf8');
+      const sep = decoded.indexOf(':');
+      if (sep !== -1) providedSecret = decoded.slice(sep + 1);
+    }
+    if (!providedSecret || !timingSafeEqualStr(providedSecret, expectedSecret)) {
+      return res.status(401).json({ error: 'invalid_client' });
+    }
+  }
+
+  oauthCodes.delete(code);
+  const accessToken = `mcp_tok_${crypto.randomBytes(32).toString('base64url')}`;
+  const expiresIn = 30 * 24 * 60 * 60; // 30 days
+  oauthTokens.set(accessToken, {
+    clientId: record.clientId || OAUTH_CLIENT_ID,
+    expiresAt: Date.now() + expiresIn * 1000,
+  });
+
+  return res.json({
+    access_token: accessToken,
+    token_type: 'Bearer',
+    expires_in: expiresIn,
+    scope: 'mcp',
+  });
+});
+
 // Single-level preview static server (called by Caddy for preview-<name>.jkey.ir)
 app.get('/internal/preview/*', async (req, res) => {
   try {
@@ -1673,9 +1835,13 @@ app.post('/api/tools/:name', auth, rateLimitMiddleware, async (req, res) => {
   }
 });
 
+app.get('/mcp', (_req, res) => res.set('Allow', 'POST').sendStatus(405));
+
 app.post('/mcp', auth, rateLimitMiddleware, async (req, res) => {
   const { id, method, params } = req.body || {};
   try {
+    if (method && id === undefined) return res.sendStatus(202); // notifications
+    if (method === 'ping') return res.json({ jsonrpc: '2.0', id, result: {} });
     if (method === 'initialize') {
       return res.json({
         jsonrpc: '2.0',
@@ -1691,18 +1857,27 @@ app.post('/mcp', auth, rateLimitMiddleware, async (req, res) => {
       return res.json({ jsonrpc: '2.0', id, result: { tools: TOOL_DEFS } });
     }
     if (method === 'tools/call') {
-      const data = await runTool(params?.name, params?.arguments || {});
-      await appendAudit({ mcp_tool: params?.name, ok: true });
-      return res.json({
-        jsonrpc: '2.0',
-        id,
-        result: { content: [{ type: 'text', text: JSON.stringify(data) }] },
-      });
+      try {
+        const data = await runTool(params?.name, params?.arguments || {});
+        await appendAudit({ mcp_tool: params?.name, ok: true });
+        return res.json({
+          jsonrpc: '2.0',
+          id,
+          result: { content: [{ type: 'text', text: JSON.stringify(data) }] },
+        });
+      } catch (err) {
+        await appendAudit({ mcp_tool: params?.name, ok: false, error: err.message });
+        return res.json({
+          jsonrpc: '2.0',
+          id,
+          result: { content: [{ type: 'text', text: redactSecrets(err.message) }], isError: true },
+        });
+      }
     }
-    return res.status(400).json({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found' } });
+    return res.json({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found' } });
   } catch (err) {
     await appendAudit({ mcp_method: method, ok: false, error: err.message });
-    return res.json({ jsonrpc: '2.0', id, error: { code: -32000, message: err.message } });
+    return res.json({ jsonrpc: '2.0', id, error: { code: -32000, message: redactSecrets(err.message) } });
   }
 });
 
