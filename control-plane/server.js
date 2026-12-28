@@ -81,6 +81,127 @@ function compressOutput(text, { raw = false, headLines = 40, tailLines = 60 } = 
   ].join('\n');
 }
 
+// --- Phase 2: Project Map, Search & File Outline (Language-Agnostic) ---
+const IGNORE_DIRS = new Set([
+  'node_modules', '.git', 'vendor', '__pycache__', '.venv', 'venv',
+  'dist', 'build', '.next', '.nuxt', '.cache', 'coverage', '.idea', '.vscode',
+]);
+
+async function buildProjectTree(dir, baseDir, { maxDepth = 4, maxEntries = 200, depth = 0, state = { count: 0, truncated: false } } = {}) {
+  if (depth > maxDepth || state.count >= maxEntries) {
+    state.truncated = true;
+    return [];
+  }
+  let entries;
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  entries.sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name));
+
+  const lines = [];
+  const indent = '  '.repeat(depth);
+  for (const entry of entries) {
+    if (state.count >= maxEntries) {
+      state.truncated = true;
+      break;
+    }
+    if (entry.isDirectory()) {
+      if (IGNORE_DIRS.has(entry.name)) continue;
+      state.count++;
+      lines.push(`${indent}${entry.name}/`);
+      const sub = await buildProjectTree(path.join(dir, entry.name), baseDir, { maxDepth, maxEntries, depth: depth + 1, state });
+      lines.push(...sub);
+    } else {
+      state.count++;
+      lines.push(`${indent}${entry.name}`);
+    }
+  }
+  return lines;
+}
+
+async function searchInProject(dir, baseDir, query, { maxResults = 50, results = [], caseSensitive = false } = {}) {
+  if (results.length >= maxResults) return results;
+  let entries;
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true });
+  } catch {
+    return results;
+  }
+
+  const needle = caseSensitive ? query : query.toLowerCase();
+  for (const entry of entries) {
+    if (results.length >= maxResults) break;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (IGNORE_DIRS.has(entry.name)) continue;
+      await searchInProject(full, baseDir, query, { maxResults, results, caseSensitive });
+    } else {
+      let stat;
+      try {
+        stat = await fs.stat(full);
+      } catch {
+        continue;
+      }
+      if (stat.size > 512 * 1024) continue; // skip large/binary files
+      let content;
+      try {
+        content = await fs.readFile(full, 'utf8');
+      } catch {
+        continue;
+      }
+      if (content.includes('\0')) continue; // skip binary
+      const rel = path.relative(baseDir, full);
+      const lines = content.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const hay = caseSensitive ? line : line.toLowerCase();
+        if (hay.includes(needle)) {
+          results.push({
+            file: rel,
+            line: i + 1,
+            text: redactSecrets(line.trim()).slice(0, 180),
+          });
+          if (results.length >= maxResults) break;
+        }
+      }
+    }
+  }
+  return results;
+}
+
+function extractOutline(content) {
+  const lines = content.split(/\r?\n/);
+  const patterns = [
+    // JS/TS
+    /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z0-9_$]+)/,
+    /^\s*(?:export\s+)?(?:abstract\s+)?class\s+([A-Za-z0-9_$]+)/,
+    /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z0-9_$]+)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z0-9_$]+)\s*=>/,
+    // PHP
+    /^\s*(?:abstract\s+|final\s+)?(?:class|interface|trait|enum)\s+([A-Za-z0-9_]+)/,
+    /^\s*(?:public|protected|private|static|\s)*function\s+([A-Za-z0-9_]+)\s*\(/,
+    // Python
+    /^\s*(?:async\s+)?def\s+([A-Za-z0-9_]+)\s*\(/,
+    /^\s*class\s+([A-Za-z0-9_]+)\s*[:(]/,
+    // Go / Rust
+    /^\s*func\s+(?:\([^)]+\)\s*)?([A-Za-z0-9_]+)\s*\(/,
+    /^\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z0-9_]+)/,
+    /^\s*(?:pub\s+)?(?:struct|enum|trait)\s+([A-Za-z0-9_]+)/,
+  ];
+  const outline = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    for (const re of patterns) {
+      if (re.test(line)) {
+        outline.push({ line: i + 1, signature: line.trim().slice(0, 140) });
+        break;
+      }
+    }
+  }
+  return outline;
+}
+
 // --- Auth & Helpers ---
 function auth(req, res, next) {
   if (!API_TOKEN) return res.status(500).json({ error: 'API_TOKEN not configured' });
@@ -179,6 +300,48 @@ async function runTool(name, args = {}) {
       const entries = await fs.readdir(target, { withFileTypes: true });
       return {
         entries: entries.map((e) => ({ name: e.name, type: e.isDirectory() ? 'dir' : 'file' })),
+      };
+    }
+
+    case 'get_project_map': {
+      const { base } = resolveSafePath(args.project_id, '.');
+      const maxDepth = Math.min(Math.max(Number(args.max_depth || 4), 1), 8);
+      const maxEntries = Math.min(Math.max(Number(args.max_entries || 200), 10), 500);
+      const state = { count: 0, truncated: false };
+      const lines = await buildProjectTree(base, base, { maxDepth, maxEntries, state });
+      return {
+        project_id: args.project_id,
+        entries_count: state.count,
+        truncated: state.truncated,
+        tree: lines.join('\n'),
+      };
+    }
+
+    case 'search_code': {
+      const { base } = resolveSafePath(args.project_id, '.');
+      const query = String(args.query || '').trim();
+      if (!query) throw new Error('query is required');
+      const maxResults = Math.min(Math.max(Number(args.max_results || 50), 1), 100);
+      const caseSensitive = Boolean(args.case_sensitive);
+      const results = await searchInProject(base, base, query, { maxResults, caseSensitive });
+      return {
+        query,
+        count: results.length,
+        truncated: results.length >= maxResults,
+        results,
+      };
+    }
+
+    case 'get_file_outline': {
+      const { target } = resolveSafePath(args.project_id, args.path);
+      const content = await fs.readFile(target, 'utf8');
+      const lines = content.split(/\r?\n/);
+      const outline = extractOutline(content);
+      return {
+        path: args.path,
+        total_lines: lines.length,
+        symbols_count: outline.length,
+        outline,
       };
     }
 
@@ -327,6 +490,45 @@ const TOOL_DEFS = [
     },
   },
   {
+    name: 'get_project_map',
+    description: 'Get compact project directory tree (ignores heavy dirs like node_modules, .git, vendor)',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string' },
+        max_depth: { type: 'number', description: 'Max directory depth (default 4)' },
+        max_entries: { type: 'number', description: 'Max entries to return (default 200)' },
+      },
+      required: ['project_id'],
+    },
+  },
+  {
+    name: 'search_code',
+    description: 'Fast text search across project files (max 50 results, secret-redacted)',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string' },
+        query: { type: 'string' },
+        max_results: { type: 'number', description: 'Max results (default 50, max 100)' },
+        case_sensitive: { type: 'boolean' },
+      },
+      required: ['project_id', 'query'],
+    },
+  },
+  {
+    name: 'get_file_outline',
+    description: 'Extract line-numbered outline (functions, classes, methods) without reading whole file',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string' },
+        path: { type: 'string' },
+      },
+      required: ['project_id', 'path'],
+    },
+  },
+  {
     name: 'read_file',
     description: 'Read file content with optional line range',
     inputSchema: {
@@ -418,7 +620,7 @@ app.post('/mcp', auth, async (req, res) => {
         id,
         result: {
           protocolVersion: '2024-11-05',
-          serverInfo: { name: 'ai-dev-sandbox', version: '1.1.0' },
+          serverInfo: { name: 'ai-dev-sandbox', version: '1.2.0' },
           capabilities: { tools: {} },
         },
       });
