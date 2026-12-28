@@ -3,13 +3,16 @@ import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
 import v8 from 'v8';
+import http from 'http';
+import net from 'net';
+import os from 'os';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { fileURLToPath } from 'url';
 
 const execFileAsync = promisify(execFile);
 
-const SERVER_VERSION = '1.7.0';
+const SERVER_VERSION = '1.8.0';
 const PORT = Number(process.env.PORT || 3000);
 const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || 'https://api.jkey.ir').replace(/\/+$/, '');
 const OAUTH_CLIENT_ID = process.env.OAUTH_CLIENT_ID || 'ai-dev-sandbox';
@@ -33,6 +36,161 @@ const MAX_MEM_CACHE_PROJECTS = Number(process.env.MAX_MEM_CACHE_PROJECTS || 50);
 
 export const app = express();
 app.disable('x-powered-by');
+// --- Phase 8: Long-running services, logs & monitoring ---
+const SANDBOX_NETWORK = process.env.SANDBOX_NETWORK || 'aidev-net';
+const SELF_CONTAINER = process.env.SELF_CONTAINER || os.hostname();
+const serviceName = (id) => `aidev-${id}`;
+
+async function docker(args, timeout = 60000) {
+  const { stdout, stderr } = await execFileAsync('docker', args, { timeout, maxBuffer: 4 * 1024 * 1024 });
+  return { stdout, stderr };
+}
+
+// Shared network so this server can reach sandbox containers by name.
+export async function ensureNetwork() {
+  await docker(['network', 'inspect', SANDBOX_NETWORK]).catch(() => docker(['network', 'create', SANDBOX_NETWORK]));
+  try {
+    await docker(['network', 'connect', SANDBOX_NETWORK, SELF_CONTAINER]);
+  } catch (err) {
+    if (!/already exists/i.test(err.stderr || '')) console.warn('network connect failed:', err.stderr || err.message);
+  }
+}
+
+const jsonLines = (text) => text.trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+
+async function setProjectPort(projectId, port) {
+  const db = await loadDb();
+  const project = db.projects.find((p) => p.id === projectId);
+  if (!project) throw new Error(`Project not found: ${projectId}`);
+  if (port) project.port = port;
+  else delete project.port;
+  await saveDb(db);
+}
+
+const removeService = (id) => docker(['rm', '-f', serviceName(id)]).catch(() => {});
+
+async function runServiceTool(name, args) {
+  if (name === 'server_monitor') {
+    const view = String(args.view || 'overview');
+    if (view === 'overview') {
+      const disk = await fs.statfs(WORKSPACES_DIR);
+      return {
+        load_avg: os.loadavg(),
+        cpus: os.cpus().length,
+        mem_total_mb: Math.round(os.totalmem() / 1048576),
+        mem_free_mb: Math.round(os.freemem() / 1048576),
+        disk_free_gb: Math.round((disk.bavail * disk.bsize) / 1e9),
+      };
+    }
+    if (view === 'containers') return { containers: jsonLines((await docker(['ps', '-a', '--format', '{{json .}}'])).stdout) };
+    if (view === 'stats') return { stats: jsonLines((await docker(['stats', '--no-stream', '--format', '{{json .}}'])).stdout) };
+    if (view === 'docker_disk') return { output: (await docker(['system', 'df'])).stdout };
+    if (view === 'container_logs') {
+      const container = assertSafeGitRef(args.container, 'container');
+      const tail = Math.min(Math.max(Number(args.tail || 100), 1), 1000);
+      const r = await docker(['logs', '--timestamps', '--tail', String(tail), container]);
+      return { container, logs: compressOutput(r.stdout + r.stderr, { headLines: 20, tailLines: 200 }) };
+    }
+    if (view === 'audit') {
+      const raw = await fs.readFile(path.join(LOGS_DIR, 'audit.jsonl'), 'utf8').catch(() => '');
+      return { entries: redactSecrets(raw.trim().split('\n').slice(-50).join('\n')) };
+    }
+    throw new Error(`Unknown view: ${view}`);
+  }
+
+  const id = args.project_id;
+  resolveSafePath(id, '.');
+  const cname = serviceName(id);
+
+  if (name === 'service_start') {
+    const cmd = String(args.command || '').trim();
+    if (!cmd) throw new Error('command is required');
+    const port = args.port ? Number(args.port) : null;
+    if (port && !(Number.isInteger(port) && port > 0 && port < 65536)) throw new Error('Invalid port');
+    await setProjectPort(id, port);
+    await ensureNetwork();
+    await removeService(id);
+    await docker([
+      'run', '-d', '--name', cname, '--label', 'aidev=1', '--network', SANDBOX_NETWORK,
+      '--restart', port ? 'unless-stopped' : 'no',
+      '--memory=1g', '--cpus=1.5', '--pids-limit=256', '--security-opt', 'no-new-privileges',
+      '--log-opt', 'max-size=5m', '--log-opt', 'max-file=2',
+      '-e', 'HOST=0.0.0.0', ...(port ? ['-e', `PORT=${port}`] : []),
+      '-v', `${path.join(HOST_WORKSPACES_DIR, id)}:/workspace`, '-w', '/workspace',
+      SANDBOX_IMAGE, 'sh', '-lc', cmd,
+    ]);
+    return { started: true, container: cname, port };
+  }
+  if (name === 'service_status') {
+    try {
+      const [info] = JSON.parse((await docker(['inspect', cname])).stdout);
+      return { exists: true, state: info.State, restarts: info.RestartCount, command: info.Config.Cmd?.at(-1) };
+    } catch {
+      return { exists: false };
+    }
+  }
+  if (name === 'service_logs') {
+    const tail = Math.min(Math.max(Number(args.tail || 100), 1), 1000);
+    const r = await docker(['logs', '--timestamps', '--tail', String(tail), cname]);
+    return { logs: compressOutput(r.stdout + r.stderr, { raw: Boolean(args.raw), headLines: 20, tailLines: 200 }) };
+  }
+  if (name === 'service_stop') {
+    await removeService(id);
+    await setProjectPort(id, null);
+    return { stopped: true };
+  }
+  // http_check
+  const db = await loadDb();
+  const port = db.projects.find((p) => p.id === id)?.port;
+  if (!port) throw new Error('No service port. Start with service_start and a port.');
+  const urlPath = `/${String(args.path || '').replace(/^\/+/, '')}`;
+  return new Promise((resolve, reject) => {
+    const req = http.get({ host: cname, port, path: urlPath, headers: { host: 'localhost' }, timeout: 10000 }, (res) => {
+      let body = '';
+      res.on('data', (c) => { if (body.length < 4000) body += c; });
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: redactSecrets(body.slice(0, 4000)) }));
+    });
+    req.on('timeout', () => req.destroy(new Error('Request timed out')));
+    req.on('error', reject);
+  });
+}
+
+async function findServiceProject(req) {
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(':')[0].toLowerCase();
+  const suffix = `.${PREVIEW_ROOT_DOMAIN}`;
+  if (!host.endsWith(suffix) || !host.startsWith(PREVIEW_SUBDOMAIN_PREFIX)) return null;
+  const sub = host.slice(PREVIEW_SUBDOMAIN_PREFIX.length, -suffix.length);
+  const db = await loadDb();
+  return db.projects.find((p) => p.subdomain === sub && p.port) || null;
+}
+
+// Reverse proxy preview domains to running services (must stay before body parsers).
+app.use('/internal/preview', async (req, res, next) => {
+  const project = await findServiceProject(req).catch(() => null);
+  if (!project) return next();
+  const upstream = http.request(
+    { host: serviceName(project.id), port: project.port, method: req.method, path: req.url, headers: { ...req.headers, host: 'localhost' } },
+    (r) => { res.writeHead(r.statusCode || 502, r.headers); r.pipe(res); }
+  );
+  upstream.on('error', () => (res.headersSent ? res.destroy() : res.status(502).send('Service not reachable')));
+  req.pipe(upstream);
+});
+
+// WebSocket upgrade (Vite HMR, sockets)
+async function proxyUpgrade(req, socket, head) {
+  socket.on('error', () => socket.destroy());
+  const project = await findServiceProject(req).catch(() => null);
+  if (!project) return socket.destroy();
+  const upstream = net.connect(project.port, serviceName(project.id), () => {
+    const url = req.url.replace(/^\/internal\/preview/, '') || '/';
+    const headers = Object.entries({ ...req.headers, host: 'localhost' }).map(([k, v]) => `${k}: ${v}`).join('\r\n');
+    upstream.write(`${req.method} ${url} HTTP/1.1\r\n${headers}\r\n\r\n`);
+    upstream.write(head);
+    upstream.pipe(socket).pipe(upstream);
+  });
+  upstream.on('error', () => socket.destroy());
+}
+
 app.use(express.json({ limit: '5mb' }));
 app.use(express.urlencoded({ extended: false }));
 
@@ -552,6 +710,16 @@ export function buildPreviewFqdn(name) {
 const oauthCodes = new Map(); // code -> { redirectUri, clientId, expiresAt }
 const oauthTokens = new Map(); // token -> { clientId, expiresAt }
 
+const TOKENS_DB = path.join(DATA_DIR, 'oauth-tokens.json');
+async function loadTokens() {
+  try {
+    for (const [k, v] of JSON.parse(await fs.readFile(TOKENS_DB, 'utf8'))) oauthTokens.set(k, v);
+  } catch {
+    // none saved yet
+  }
+}
+const saveTokens = () => fs.writeFile(TOKENS_DB, JSON.stringify([...oauthTokens]), { mode: 0o600 }).catch(() => {});
+
 function pruneOAuthMaps() {
   const now = Date.now();
   for (const [k, v] of oauthCodes.entries()) {
@@ -680,6 +848,7 @@ export async function runTool(name, args = {}) {
 
     case 'delete_project': {
       const { base } = resolveSafePath(args.project_id, '.');
+      await removeService(args.project_id);
       await fs.rm(base, { recursive: true, force: true });
       clearGraphCache(args.project_id);
       const db = await loadDb();
@@ -954,7 +1123,7 @@ export async function runTool(name, args = {}) {
     case 'exec_ephemeral': {
       resolveSafePath(args.project_id, '.');
       const hostBase = path.join(HOST_WORKSPACES_DIR, args.project_id);
-      const timeoutMs = Math.min(Math.max(Number(args.timeout_ms || 30000), 1000), 120000);
+      const timeoutMs = Math.min(Math.max(Number(args.timeout_ms || 30000), 1000), 600000);
       const cmd = String(args.command || '').trim();
       const raw = Boolean(args.raw);
 
@@ -963,7 +1132,7 @@ export async function runTool(name, args = {}) {
       const dockerArgs = [
         'run',
         '--rm',
-        '--network=none',
+        `--network=${args.network === false ? 'none' : SANDBOX_NETWORK}`,
         '--memory=1g',
         '--cpus=1.5',
         '--pids-limit=128',
@@ -974,6 +1143,8 @@ export async function runTool(name, args = {}) {
         '-lc',
         cmd,
       ];
+
+      if (args.network !== false) await ensureNetwork();
 
       let stdout = '';
       let stderr = '';
@@ -1319,6 +1490,14 @@ export async function runTool(name, args = {}) {
       }
     }
 
+    case 'service_start':
+    case 'service_status':
+    case 'service_logs':
+    case 'service_stop':
+    case 'http_check':
+    case 'server_monitor':
+      return runServiceTool(name, args);
+
     default:
       throw new Error(`Unknown tool: ${name}`);
   }
@@ -1515,7 +1694,7 @@ export const TOOL_DEFS = [
   },
   {
     name: 'exec_ephemeral',
-    description: 'Run command inside isolated Docker sandbox',
+    description: 'Run a one-off command in the Docker sandbox (internet on by default; use for npm install, build, test). For servers or jobs over 2 minutes use service_start',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1523,6 +1702,7 @@ export const TOOL_DEFS = [
         command: { type: 'string' },
         timeout_ms: { type: 'number' },
         raw: { type: 'boolean', description: 'Return uncompressed output' },
+        network: { type: 'boolean', description: 'Internet access (default true)' },
       },
       required: ['project_id', 'command'],
     },
@@ -1641,6 +1821,30 @@ export const TOOL_DEFS = [
         publish_dir: { type: 'string', description: 'Output directory to serve (default: dist)' },
       },
       required: ['op'],
+    },
+  },
+  ...[
+    ['service_start', 'Start a long-running container (dev server, API, or background job). Server must listen on 0.0.0.0:port, e.g. "npx vite --host 0.0.0.0 --port 5173". Then domain_manage assign gives a public URL',
+      { command: { type: 'string' }, port: { type: 'number', description: 'Omit for background jobs' } }, ['command']],
+    ['service_status', 'State, exit code and restart count of the project service', {}, []],
+    ['service_logs', 'Console output of the project service', { tail: { type: 'number' }, raw: { type: 'boolean' } }, []],
+    ['service_stop', 'Stop and remove the project service', {}, []],
+    ['http_check', 'HTTP GET against the running service, for debugging', { path: { type: 'string' } }, []],
+  ].map(([name, description, props, required]) => ({
+    name,
+    description,
+    inputSchema: { type: 'object', properties: { project_id: { type: 'string' }, ...props }, required: ['project_id', ...required] },
+  })),
+  {
+    name: 'server_monitor',
+    description: 'Read-only server monitoring: host load/memory/disk, containers, stats, docker disk, container logs, audit log',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        view: { type: 'string', enum: ['overview', 'containers', 'stats', 'docker_disk', 'container_logs', 'audit'] },
+        container: { type: 'string', description: 'For container_logs' },
+        tail: { type: 'number' },
+      },
     },
   },
 ];
@@ -1774,6 +1978,7 @@ app.post('/oauth/token', (req, res) => {
     clientId: record.clientId || OAUTH_CLIENT_ID,
     expiresAt: Date.now() + expiresIn * 1000,
   });
+  saveTokens();
 
   return res.json({
     access_token: accessToken,
@@ -1839,53 +2044,39 @@ app.get('/mcp', (_req, res) => res.set('Allow', 'POST').sendStatus(405));
 
 app.post('/mcp', auth, rateLimitMiddleware, async (req, res) => {
   const { id, method, params } = req.body || {};
-  try {
-    if (method && id === undefined) return res.sendStatus(202); // notifications
-    if (method === 'ping') return res.json({ jsonrpc: '2.0', id, result: {} });
-    if (method === 'initialize') {
-      return res.json({
-        jsonrpc: '2.0',
-        id,
-        result: {
-          protocolVersion: '2024-11-05',
-          serverInfo: { name: 'ai-dev-sandbox', version: SERVER_VERSION },
-          capabilities: { tools: {} },
-        },
-      });
-    }
-    if (method === 'tools/list') {
-      return res.json({ jsonrpc: '2.0', id, result: { tools: TOOL_DEFS } });
-    }
-    if (method === 'tools/call') {
-      try {
-        const data = await runTool(params?.name, params?.arguments || {});
-        await appendAudit({ mcp_tool: params?.name, ok: true });
-        return res.json({
-          jsonrpc: '2.0',
-          id,
-          result: { content: [{ type: 'text', text: JSON.stringify(data) }] },
-        });
-      } catch (err) {
-        await appendAudit({ mcp_tool: params?.name, ok: false, error: err.message });
-        return res.json({
-          jsonrpc: '2.0',
-          id,
-          result: { content: [{ type: 'text', text: redactSecrets(err.message) }], isError: true },
-        });
-      }
-    }
-    return res.json({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found' } });
-  } catch (err) {
-    await appendAudit({ mcp_method: method, ok: false, error: err.message });
-    return res.json({ jsonrpc: '2.0', id, error: { code: -32000, message: redactSecrets(err.message) } });
+  const reply = (result) => res.json({ jsonrpc: '2.0', id, result });
+  if (method && id === undefined) return res.sendStatus(202); // notifications
+  if (method === 'ping') return reply({});
+  if (method === 'initialize') {
+    return reply({
+      protocolVersion: '2024-11-05',
+      serverInfo: { name: 'ai-dev-sandbox', version: SERVER_VERSION },
+      capabilities: { tools: {} },
+    });
   }
+  if (method === 'tools/list') return reply({ tools: TOOL_DEFS });
+  if (method === 'tools/call') {
+    try {
+      const data = await runTool(params?.name, params?.arguments || {});
+      await appendAudit({ mcp_tool: params?.name, ok: true });
+      return reply({ content: [{ type: 'text', text: JSON.stringify(data) }] });
+    } catch (err) {
+      const message = redactSecrets(err.stderr || err.message);
+      await appendAudit({ mcp_tool: params?.name, ok: false, error: message });
+      return reply({ content: [{ type: 'text', text: message }], isError: true });
+    }
+  }
+  return res.json({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found' } });
 });
 
 // --- Graceful Startup & Shutdown (Only when executed directly) ---
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   await ensureDirs();
+  await loadTokens();
+  await ensureNetwork().catch((err) => console.warn('network setup failed:', err.message));
   const server = app.listen(PORT, () => console.log(`control-plane v${SERVER_VERSION} listening on :${PORT}`));
+  server.on('upgrade', proxyUpgrade);
   const shutdown = (signal) => {
     console.log(`Received ${signal}, shutting down gracefully...`);
     server.close(() => process.exit(0));
