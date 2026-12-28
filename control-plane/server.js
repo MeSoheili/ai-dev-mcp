@@ -19,6 +19,7 @@ const PROJECTS_DB = path.join(DATA_DIR, 'projects.json');
 const app = express();
 app.use(express.json({ limit: '5mb' }));
 
+// CORS middleware for browser-based MCP clients (Canvas, etc.)
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
   res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -27,6 +28,60 @@ app.use((req, res, next) => {
   next();
 });
 
+// --- Phase 1: Output Compression & Secret Redaction ---
+const ANSI_REGEX = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
+
+function redactSecrets(text) {
+  if (!text) return '';
+  let out = String(text);
+  const apiToken = process.env.API_TOKEN;
+  if (apiToken && apiToken.length >= 8) {
+    out = out.split(apiToken).join('[REDACTED_API_TOKEN]');
+  }
+  out = out
+    .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/\b(sk-[A-Za-z0-9]{20,})\b/g, '[REDACTED_OPENAI_KEY]')
+    .replace(/\b(gh[pousr]_[A-Za-z0-9_]{20,})\b/g, '[REDACTED_GITHUB_TOKEN]')
+    .replace(/(API_KEY|API_TOKEN|SECRET_KEY|PASSWORD|DB_PASS)\s*[:=]\s*['"]?[^\s'"]+['"]?/gi, '$1=[REDACTED]');
+  return out;
+}
+
+function compressOutput(text, { raw = false, headLines = 40, tailLines = 60 } = {}) {
+  const safe = redactSecrets(text || '');
+  if (raw) return safe;
+
+  const cleaned = safe.replace(ANSI_REGEX, '').replace(/\r\n/g, '\n');
+  const lines = cleaned.split('\n');
+
+  // Collapse consecutive duplicate lines
+  const deduped = [];
+  let prev = null;
+  let count = 0;
+  for (const line of lines) {
+    if (line === prev && line.trim() !== '') {
+      count++;
+    } else {
+      if (count > 1) deduped.push(`  ... (previous line repeated ${count}x)`);
+      deduped.push(line);
+      prev = line;
+      count = 1;
+    }
+  }
+  if (count > 1) deduped.push(`  ... (previous line repeated ${count}x)`);
+
+  // Truncate middle if too long
+  const maxLines = headLines + tailLines + 5;
+  if (deduped.length <= maxLines) return deduped.join('\n');
+
+  const omitted = deduped.length - headLines - tailLines;
+  return [
+    ...deduped.slice(0, headLines),
+    `\n... [${omitted} lines omitted for token optimization — pass raw:true to see full output] ...\n`,
+    ...deduped.slice(-tailLines),
+  ].join('\n');
+}
+
+// --- Auth & Helpers ---
 function auth(req, res, next) {
   if (!API_TOKEN) return res.status(500).json({ error: 'API_TOKEN not configured' });
   const hdr = req.headers.authorization || '';
@@ -74,6 +129,7 @@ async function appendAudit(entry) {
   await fs.appendFile(path.join(LOGS_DIR, 'audit.jsonl'), line);
 }
 
+// --- Tool Execution ---
 async function runTool(name, args = {}) {
   switch (name) {
     case 'create_project': {
@@ -86,7 +142,11 @@ async function runTool(name, args = {}) {
       if (stack === 'node' || stack === 'fullstack') {
         await fs.writeFile(
           path.join(base, 'package.json'),
-          JSON.stringify({ name: args.name || id, private: true, scripts: { test: 'node -e "console.log(\'ok\')"' } }, null, 2)
+          JSON.stringify(
+            { name: args.name || id, private: true, scripts: { test: 'node -e "console.log(\'ok\')"' } },
+            null,
+            2
+          )
         );
       }
       if (stack === 'php' || stack === 'fullstack') {
@@ -124,8 +184,22 @@ async function runTool(name, args = {}) {
 
     case 'read_file': {
       const { target } = resolveSafePath(args.project_id, args.path);
-      const content = await fs.readFile(target, 'utf8');
-      return { path: args.path, content };
+      const rawContent = await fs.readFile(target, 'utf8');
+      const lines = rawContent.split(/\r?\n/);
+      const totalLines = lines.length;
+
+      const startLine = args.start_line ? Math.max(1, Number(args.start_line)) : 1;
+      const endLine = args.end_line ? Math.min(totalLines, Number(args.end_line)) : totalLines;
+      const slice = lines.slice(startLine - 1, endLine);
+      const numbered = slice.map((l, idx) => `${startLine + idx}: ${l}`).join('\n');
+
+      return {
+        path: args.path,
+        total_lines: totalLines,
+        start_line: startLine,
+        end_line: endLine,
+        content: redactSecrets(numbered),
+      };
     }
 
     case 'write_file': {
@@ -147,10 +221,12 @@ async function runTool(name, args = {}) {
     }
 
     case 'exec_ephemeral': {
-      const { base } = resolveSafePath(args.project_id, '.');
+      resolveSafePath(args.project_id, '.');
       const hostBase = path.join(HOST_WORKSPACES_DIR, args.project_id);
       const timeoutMs = Math.min(Math.max(Number(args.timeout_ms || 30000), 1000), 120000);
       const cmd = String(args.command || '').trim();
+      const raw = Boolean(args.raw);
+
       if (!cmd) throw new Error('command is required');
 
       const dockerArgs = [
@@ -184,7 +260,12 @@ async function runTool(name, args = {}) {
 
       const logEntry = { ts: new Date().toISOString(), project_id: args.project_id, cmd, exitCode, stdout, stderr };
       await fs.appendFile(path.join(LOGS_DIR, `${args.project_id}.log`), JSON.stringify(logEntry) + '\n');
-      return { exitCode, stdout, stderr };
+      return {
+        exitCode,
+        stdout: compressOutput(stdout, { raw }),
+        stderr: compressOutput(stderr, { raw }),
+        compressed: !raw,
+      };
     }
 
     case 'get_logs': {
@@ -206,18 +287,115 @@ async function runTool(name, args = {}) {
   }
 }
 
+// --- MCP Tool Definitions ---
 const TOOL_DEFS = [
-  { name: 'create_project', description: 'Create isolated dev workspace', inputSchema: { type: 'object', properties: { name: { type: 'string' }, stack: { type: 'string', enum: ['node', 'php', 'fullstack'] } } } },
-  { name: 'list_projects', description: 'List projects', inputSchema: { type: 'object', properties: {} } },
-  { name: 'delete_project', description: 'Delete project workspace', inputSchema: { type: 'object', properties: { project_id: { type: 'string' } }, required: ['project_id'] } },
-  { name: 'list_files', description: 'List files in project', inputSchema: { type: 'object', properties: { project_id: { type: 'string' }, path: { type: 'string' } }, required: ['project_id'] } },
-  { name: 'read_file', description: 'Read file content', inputSchema: { type: 'object', properties: { project_id: { type: 'string' }, path: { type: 'string' } }, required: ['project_id', 'path'] } },
-  { name: 'write_file', description: 'Write file content', inputSchema: { type: 'object', properties: { project_id: { type: 'string' }, path: { type: 'string' }, content: { type: 'string' } }, required: ['project_id', 'path', 'content'] } },
-  { name: 'patch_file', description: 'Replace text block in file', inputSchema: { type: 'object', properties: { project_id: { type: 'string' }, path: { type: 'string' }, search: { type: 'string' }, replace: { type: 'string' } }, required: ['project_id', 'path', 'search', 'replace'] } },
-  { name: 'exec_ephemeral', description: 'Run command inside isolated Docker sandbox', inputSchema: { type: 'object', properties: { project_id: { type: 'string' }, command: { type: 'string' }, timeout_ms: { type: 'number' } }, required: ['project_id', 'command'] } },
-  { name: 'get_logs', description: 'Read execution error/output logs', inputSchema: { type: 'object', properties: { project_id: { type: 'string' }, lines: { type: 'number' } }, required: ['project_id'] } },
+  {
+    name: 'create_project',
+    description: 'Create isolated dev workspace',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string' },
+        stack: { type: 'string', enum: ['node', 'php', 'fullstack'] },
+      },
+    },
+  },
+  {
+    name: 'list_projects',
+    description: 'List projects',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'delete_project',
+    description: 'Delete project workspace',
+    inputSchema: {
+      type: 'object',
+      properties: { project_id: { type: 'string' } },
+      required: ['project_id'],
+    },
+  },
+  {
+    name: 'list_files',
+    description: 'List files in project',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string' },
+        path: { type: 'string' },
+      },
+      required: ['project_id'],
+    },
+  },
+  {
+    name: 'read_file',
+    description: 'Read file content with optional line range',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string' },
+        path: { type: 'string' },
+        start_line: { type: 'number', description: '1-based start line' },
+        end_line: { type: 'number', description: '1-based end line' },
+      },
+      required: ['project_id', 'path'],
+    },
+  },
+  {
+    name: 'write_file',
+    description: 'Write file content',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string' },
+        path: { type: 'string' },
+        content: { type: 'string' },
+      },
+      required: ['project_id', 'path', 'content'],
+    },
+  },
+  {
+    name: 'patch_file',
+    description: 'Replace text block in file',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string' },
+        path: { type: 'string' },
+        search: { type: 'string' },
+        replace: { type: 'string' },
+      },
+      required: ['project_id', 'path', 'search', 'replace'],
+    },
+  },
+  {
+    name: 'exec_ephemeral',
+    description: 'Run command inside isolated Docker sandbox',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string' },
+        command: { type: 'string' },
+        timeout_ms: { type: 'number' },
+        raw: { type: 'boolean', description: 'Return uncompressed output' },
+      },
+      required: ['project_id', 'command'],
+    },
+  },
+  {
+    name: 'get_logs',
+    description: 'Read execution error/output logs',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string' },
+        lines: { type: 'number' },
+      },
+      required: ['project_id'],
+    },
+  },
 ];
 
+// --- HTTP Routes ---
 app.get('/health', (_req, res) => res.json({ ok: true }));
 
 app.post('/api/tools/:name', auth, async (req, res) => {
@@ -235,7 +413,15 @@ app.post('/mcp', auth, async (req, res) => {
   const { id, method, params } = req.body || {};
   try {
     if (method === 'initialize') {
-      return res.json({ jsonrpc: '2.0', id, result: { protocolVersion: '2024-11-05', serverInfo: { name: 'ai-dev-sandbox', version: '1.0.0' }, capabilities: { tools: {} } } });
+      return res.json({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: '2024-11-05',
+          serverInfo: { name: 'ai-dev-sandbox', version: '1.1.0' },
+          capabilities: { tools: {} },
+        },
+      });
     }
     if (method === 'tools/list') {
       return res.json({ jsonrpc: '2.0', id, result: { tools: TOOL_DEFS } });
@@ -243,7 +429,11 @@ app.post('/mcp', auth, async (req, res) => {
     if (method === 'tools/call') {
       const data = await runTool(params?.name, params?.arguments || {});
       await appendAudit({ mcp_tool: params?.name, ok: true });
-      return res.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(data) }] } });
+      return res.json({
+        jsonrpc: '2.0',
+        id,
+        result: { content: [{ type: 'text', text: JSON.stringify(data) }] },
+      });
     }
     return res.status(400).json({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found' } });
   } catch (err) {
