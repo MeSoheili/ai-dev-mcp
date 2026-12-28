@@ -4,19 +4,23 @@ import path from 'path';
 import crypto from 'crypto';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
+import { fileURLToPath } from 'url';
 
 const execFileAsync = promisify(execFile);
 
+const SERVER_VERSION = '1.4.0';
 const PORT = Number(process.env.PORT || 3000);
 const WORKSPACES_DIR = process.env.WORKSPACES_DIR || '/workspaces';
 const HOST_WORKSPACES_DIR = process.env.HOST_WORKSPACES_DIR || '/srv/ai-dev/workspaces';
-const DATA_DIR = '/data';
-const LOGS_DIR = '/logs';
+const DATA_DIR = process.env.DATA_DIR || '/data';
+const LOGS_DIR = process.env.LOGS_DIR || '/logs';
 const API_TOKEN = process.env.API_TOKEN || '';
 const SANDBOX_IMAGE = process.env.SANDBOX_IMAGE || 'ai-sandbox:latest';
 const PROJECTS_DB = path.join(DATA_DIR, 'projects.json');
+const MEMORY_REL_PATH = path.join('.ai', 'context.md');
 
-const app = express();
+export const app = express();
+app.disable('x-powered-by');
 app.use(express.json({ limit: '5mb' }));
 
 // CORS middleware for browser-based MCP clients (Canvas, etc.)
@@ -31,10 +35,10 @@ app.use((req, res, next) => {
 // --- Phase 1: Output Compression & Secret Redaction ---
 const ANSI_REGEX = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
 
-function redactSecrets(text) {
-  if (!text) return '';
+export function redactSecrets(text) {
+  if (text === null || text === undefined) return '';
   let out = String(text);
-  const apiToken = process.env.API_TOKEN;
+  const apiToken = process.env.API_TOKEN || API_TOKEN;
   if (apiToken && apiToken.length >= 8) {
     out = out.split(apiToken).join('[REDACTED_API_TOKEN]');
   }
@@ -46,7 +50,7 @@ function redactSecrets(text) {
   return out;
 }
 
-function compressOutput(text, { raw = false, headLines = 40, tailLines = 60 } = {}) {
+export function compressOutput(text, { raw = false, headLines = 40, tailLines = 60 } = {}) {
   const safe = redactSecrets(text || '');
   if (raw) return safe;
 
@@ -87,7 +91,11 @@ const IGNORE_DIRS = new Set([
   'dist', 'build', '.next', '.nuxt', '.cache', 'coverage', '.idea', '.vscode',
 ]);
 
-async function buildProjectTree(dir, baseDir, { maxDepth = 4, maxEntries = 200, depth = 0, state = { count: 0, truncated: false } } = {}) {
+export async function buildProjectTree(
+  dir,
+  baseDir,
+  { maxDepth = 4, maxEntries = 200, depth = 0, state = { count: 0, truncated: false } } = {}
+) {
   if (depth > maxDepth || state.count >= maxEntries) {
     state.truncated = true;
     return [];
@@ -111,7 +119,12 @@ async function buildProjectTree(dir, baseDir, { maxDepth = 4, maxEntries = 200, 
       if (IGNORE_DIRS.has(entry.name)) continue;
       state.count++;
       lines.push(`${indent}${entry.name}/`);
-      const sub = await buildProjectTree(path.join(dir, entry.name), baseDir, { maxDepth, maxEntries, depth: depth + 1, state });
+      const sub = await buildProjectTree(path.join(dir, entry.name), baseDir, {
+        maxDepth,
+        maxEntries,
+        depth: depth + 1,
+        state,
+      });
       lines.push(...sub);
     } else {
       state.count++;
@@ -121,7 +134,12 @@ async function buildProjectTree(dir, baseDir, { maxDepth = 4, maxEntries = 200, 
   return lines;
 }
 
-async function searchInProject(dir, baseDir, query, { maxResults = 50, results = [], caseSensitive = false } = {}) {
+export async function searchInProject(
+  dir,
+  baseDir,
+  query,
+  { maxResults = 50, results = [], caseSensitive = false } = {}
+) {
   if (results.length >= maxResults) return results;
   let entries;
   try {
@@ -144,14 +162,14 @@ async function searchInProject(dir, baseDir, query, { maxResults = 50, results =
       } catch {
         continue;
       }
-      if (stat.size > 512 * 1024) continue; // skip large/binary files
+      if (!stat.isFile() || stat.size > 512 * 1024) continue;
       let content;
       try {
         content = await fs.readFile(full, 'utf8');
       } catch {
         continue;
       }
-      if (content.includes('\0')) continue; // skip binary
+      if (content.includes('\0')) continue;
       const rel = path.relative(baseDir, full);
       const lines = content.split(/\r?\n/);
       for (let i = 0; i < lines.length; i++) {
@@ -171,8 +189,8 @@ async function searchInProject(dir, baseDir, query, { maxResults = 50, results =
   return results;
 }
 
-function extractOutline(content) {
-  const lines = content.split(/\r?\n/);
+export function extractOutline(content) {
+  const lines = String(content || '').split(/\r?\n/);
   const patterns = [
     // JS/TS
     /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z0-9_$]+)/,
@@ -201,10 +219,11 @@ function extractOutline(content) {
   }
   return outline;
 }
+
 // --- Phase 3: Dependency Graph, Diff Impact & Progressive Tool Discovery ---
 const CODE_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.php', '.py', '.go', '.rs']);
 
-function extractImports(content, ext) {
+export function extractImports(content, ext) {
   const deps = new Set();
   const patterns = [];
 
@@ -237,7 +256,7 @@ function extractImports(content, ext) {
   return [...deps];
 }
 
-async function buildDependencyGraph(baseDir, { maxFiles = 200 } = {}) {
+export async function buildDependencyGraph(baseDir, { maxFiles = 200 } = {}) {
   const graph = {};
   const reverse = {};
   let fileCount = 0;
@@ -262,7 +281,7 @@ async function buildDependencyGraph(baseDir, { maxFiles = 200 } = {}) {
         let content;
         try {
           const stat = await fs.stat(full);
-          if (stat.size > 512 * 1024) continue;
+          if (!stat.isFile() || stat.size > 512 * 1024) continue;
           content = await fs.readFile(full, 'utf8');
         } catch {
           continue;
@@ -284,16 +303,40 @@ async function buildDependencyGraph(baseDir, { maxFiles = 200 } = {}) {
   return { fileCount, truncated: fileCount >= maxFiles, graph, reverse };
 }
 
-// --- Auth & Helpers ---
+// --- Phase 4: Persistent Memory & Release Notes Helpers ---
+function parseGitStatusPorcelain(statusOut) {
+  const files = new Set();
+  for (const line of String(statusOut || '').split(/\r?\n/)) {
+    if (line.length < 4) continue;
+    let filePart = line.slice(3).trim();
+    if (filePart.includes(' -> ')) {
+      filePart = filePart.split(' -> ').pop().trim();
+    }
+    if (filePart) files.add(filePart);
+  }
+  return [...files];
+}
+
+// --- Auth & Safe Helpers ---
+function timingSafeEqualStr(a, b) {
+  const bufA = Buffer.from(String(a));
+  const bufB = Buffer.from(String(b));
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 function auth(req, res, next) {
-  if (!API_TOKEN) return res.status(500).json({ error: 'API_TOKEN not configured' });
+  const expected = process.env.API_TOKEN || API_TOKEN;
+  if (!expected) return res.status(500).json({ error: 'API_TOKEN not configured' });
   const hdr = req.headers.authorization || '';
-  const token = hdr.startsWith('Bearer ') ? hdr.slice(7) : '';
-  if (!token || token !== API_TOKEN) return res.status(401).json({ error: 'Unauthorized' });
+  const token = hdr.startsWith('Bearer ') ? hdr.slice(7).trim() : '';
+  if (!token || !timingSafeEqualStr(token, expected)) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
   next();
 }
 
-async function ensureDirs() {
+export async function ensureDirs() {
   await fs.mkdir(WORKSPACES_DIR, { recursive: true });
   await fs.mkdir(DATA_DIR, { recursive: true });
   await fs.mkdir(LOGS_DIR, { recursive: true });
@@ -305,22 +348,28 @@ async function ensureDirs() {
 }
 
 async function loadDb() {
-  const raw = await fs.readFile(PROJECTS_DB, 'utf8');
-  return JSON.parse(raw);
+  try {
+    const raw = await fs.readFile(PROJECTS_DB, 'utf8');
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed?.projects) ? parsed : { projects: [] };
+  } catch {
+    return { projects: [] };
+  }
 }
 
 async function saveDb(db) {
-  const tmp = `${PROJECTS_DB}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(db, null, 2));
+  const tmp = `${PROJECTS_DB}.${crypto.randomUUID()}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(db, null, 2), 'utf8');
   await fs.rename(tmp, PROJECTS_DB);
 }
 
-function resolveSafePath(projectId, relPath = '.') {
-  if (!/^[a-zA-Z0-9_-]{4,64}$/.test(projectId)) {
+export function resolveSafePath(projectId, relPath = '.') {
+  if (!projectId || !/^[a-zA-Z0-9_-]{4,64}$/.test(String(projectId))) {
     throw new Error('Invalid project_id');
   }
-  const base = path.resolve(WORKSPACES_DIR, projectId);
-  const target = path.resolve(base, relPath);
+  const safeRel = typeof relPath === 'string' && relPath.trim() ? relPath : '.';
+  const base = path.resolve(WORKSPACES_DIR, String(projectId));
+  const target = path.resolve(base, safeRel);
   if (target !== base && !target.startsWith(base + path.sep)) {
     throw new Error('Path traversal blocked');
   }
@@ -328,12 +377,16 @@ function resolveSafePath(projectId, relPath = '.') {
 }
 
 async function appendAudit(entry) {
-  const line = JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n';
-  await fs.appendFile(path.join(LOGS_DIR, 'audit.jsonl'), line);
+  try {
+    const line = JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n';
+    await fs.appendFile(path.join(LOGS_DIR, 'audit.jsonl'), line, 'utf8');
+  } catch {
+    // Audit logging must not crash the request path
+  }
 }
 
 // --- Tool Execution ---
-async function runTool(name, args = {}) {
+export async function runTool(name, args = {}) {
   switch (name) {
     case 'create_project': {
       const id = `proj_${crypto.randomBytes(6).toString('hex')}`;
@@ -414,7 +467,21 @@ async function runTool(name, args = {}) {
       };
     }
 
-case 'get_dependency_graph': {
+    case 'get_file_outline': {
+      if (!args.path) throw new Error('path is required');
+      const { target } = resolveSafePath(args.project_id, args.path);
+      const content = await fs.readFile(target, 'utf8');
+      const lines = content.split(/\r?\n/);
+      const outline = extractOutline(content);
+      return {
+        path: args.path,
+        total_lines: lines.length,
+        symbols_count: outline.length,
+        outline,
+      };
+    }
+
+    case 'get_dependency_graph': {
       const { base } = resolveSafePath(args.project_id, '.');
       const maxFiles = Math.min(Math.max(Number(args.max_files || 200), 10), 500);
       const { fileCount, truncated, graph } = await buildDependencyGraph(base, { maxFiles });
@@ -431,17 +498,18 @@ case 'get_dependency_graph': {
       let changedFiles = [];
       try {
         const { stdout: statusOut } = await execFileAsync('git', ['status', '--porcelain'], { cwd: base });
-        const fromStatus = statusOut
-          .split(/\r?\n/)
-          .map((l) => l.trim().slice(2).trim())
-          .filter(Boolean);
-        changedFiles = [...new Set(fromStatus)];
+        changedFiles = parseGitStatusPorcelain(statusOut);
       } catch {
         changedFiles = [];
       }
 
       if (!changedFiles.length) {
-        return { project_id: args.project_id, changed_files: [], impacted_files: [], message: 'No uncommitted changes detected.' };
+        return {
+          project_id: args.project_id,
+          changed_files: [],
+          impacted_files: [],
+          message: 'No uncommitted changes detected.',
+        };
       }
 
       const { reverse } = await buildDependencyGraph(base, { maxFiles: 200 });
@@ -476,21 +544,111 @@ case 'get_dependency_graph': {
       if (!found) throw new Error(`Tool not found: ${toolName}`);
       return found;
     }
-	
-    case 'get_file_outline': {
-      const { target } = resolveSafePath(args.project_id, args.path);
-      const content = await fs.readFile(target, 'utf8');
-      const lines = content.split(/\r?\n/);
-      const outline = extractOutline(content);
+
+    // --- Phase 4: Memory & Release Notes ---
+    case 'memory_read': {
+      const { target } = resolveSafePath(args.project_id, MEMORY_REL_PATH);
+      try {
+        const content = await fs.readFile(target, 'utf8');
+        return {
+          project_id: args.project_id,
+          path: MEMORY_REL_PATH,
+          exists: true,
+          content: redactSecrets(content),
+        };
+      } catch {
+        return {
+          project_id: args.project_id,
+          path: MEMORY_REL_PATH,
+          exists: false,
+          content: '',
+        };
+      }
+    }
+
+    case 'memory_update': {
+      const { target } = resolveSafePath(args.project_id, MEMORY_REL_PATH);
+      const mode = args.mode === 'append' ? 'append' : 'replace';
+      const safeContent = redactSecrets(String(args.content ?? ''));
+      await fs.mkdir(path.dirname(target), { recursive: true });
+
+      let finalContent = safeContent;
+      if (mode === 'append') {
+        let existing = '';
+        try {
+          existing = await fs.readFile(target, 'utf8');
+        } catch {
+          existing = '';
+        }
+        finalContent = existing ? `${existing.replace(/\s+$/, '')}\n\n${safeContent}\n` : `${safeContent}\n`;
+      }
+
+      await fs.writeFile(target, finalContent, 'utf8');
       return {
-        path: args.path,
-        total_lines: lines.length,
-        symbols_count: outline.length,
-        outline,
+        project_id: args.project_id,
+        path: MEMORY_REL_PATH,
+        mode,
+        updated: true,
+        length: finalContent.length,
+      };
+    }
+
+    case 'generate_release_notes': {
+      const { base } = resolveSafePath(args.project_id, '.');
+      const maxCommits = Math.min(Math.max(Number(args.max_commits || 30), 1), 200);
+      const sinceTag = String(args.since_tag || '').trim();
+      const rangeArgs = sinceTag ? [`${sinceTag}..HEAD`] : ['-n', String(maxCommits)];
+
+      let commitsRaw = '';
+      try {
+        const { stdout } = await execFileAsync(
+          'git',
+          ['log', ...rangeArgs, '--pretty=format:%h|%s'],
+          { cwd: base }
+        );
+        commitsRaw = stdout.trim();
+      } catch (err) {
+        return {
+          project_id: args.project_id,
+          commits_count: 0,
+          markdown: '',
+          message: err.stderr || err.message || 'No git commits found.',
+        };
+      }
+
+      if (!commitsRaw) {
+        return {
+          project_id: args.project_id,
+          commits_count: 0,
+          markdown: 'No commits in range.',
+        };
+      }
+
+      const lines = commitsRaw.split(/\r?\n/).filter(Boolean);
+      const groups = { feat: [], fix: [], other: [] };
+      for (const line of lines) {
+        const [hash, ...rest] = line.split('|');
+        const msg = redactSecrets(rest.join('|').trim());
+        if (/^feat(\(.+\))?:/i.test(msg)) groups.feat.push(`- ${msg} (\`${hash}\`)`);
+        else if (/^fix(\(.+\))?:/i.test(msg)) groups.fix.push(`- ${msg} (\`${hash}\`)`);
+        else groups.other.push(`- ${msg} (\`${hash}\`)`);
+      }
+
+      const sections = ['## Release Notes'];
+      if (groups.feat.length) sections.push('\n### Features\n' + groups.feat.join('\n'));
+      if (groups.fix.length) sections.push('\n### Fixes\n' + groups.fix.join('\n'));
+      if (groups.other.length) sections.push('\n### Other Changes\n' + groups.other.join('\n'));
+
+      return {
+        project_id: args.project_id,
+        commits_count: lines.length,
+        since_tag: sinceTag || null,
+        markdown: sections.join('\n'),
       };
     }
 
     case 'read_file': {
+      if (!args.path) throw new Error('path is required');
       const { target } = resolveSafePath(args.project_id, args.path);
       const rawContent = await fs.readFile(target, 'utf8');
       const lines = rawContent.split(/\r?\n/);
@@ -511,6 +669,7 @@ case 'get_dependency_graph': {
     }
 
     case 'write_file': {
+      if (!args.path) throw new Error('path is required');
       const { target } = resolveSafePath(args.project_id, args.path);
       await fs.mkdir(path.dirname(target), { recursive: true });
       await fs.writeFile(target, String(args.content ?? ''), 'utf8');
@@ -518,6 +677,7 @@ case 'get_dependency_graph': {
     }
 
     case 'patch_file': {
+      if (!args.path) throw new Error('path is required');
       const { target } = resolveSafePath(args.project_id, args.path);
       const current = await fs.readFile(target, 'utf8');
       if (typeof args.search !== 'string' || !current.includes(args.search)) {
@@ -596,7 +756,7 @@ case 'get_dependency_graph': {
 }
 
 // --- MCP Tool Definitions ---
-const TOOL_DEFS = [
+export const TOOL_DEFS = [
   {
     name: 'create_project',
     description: 'Create isolated dev workspace',
@@ -674,6 +834,76 @@ const TOOL_DEFS = [
     },
   },
   {
+    name: 'get_dependency_graph',
+    description: 'Extract import/require/use dependency graph across project files',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string' },
+        max_files: { type: 'number', description: 'Max files to scan (default 200, max 500)' },
+      },
+      required: ['project_id'],
+    },
+  },
+  {
+    name: 'get_diff_impact',
+    description: 'Analyze uncommitted git changes and find impacted dependent files (blast radius)',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string' },
+      },
+      required: ['project_id'],
+    },
+  },
+  {
+    name: 'inspect_tool',
+    description: 'Inspect full inputSchema of a specific MCP tool (or list compact tool summaries)',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tool_name: { type: 'string', description: 'Optional tool name to inspect' },
+      },
+    },
+  },
+  {
+    name: 'memory_read',
+    description: 'Read persistent project context from .ai/context.md',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string' },
+      },
+      required: ['project_id'],
+    },
+  },
+  {
+    name: 'memory_update',
+    description: 'Update or append persistent project context in .ai/context.md (secret-redacted)',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string' },
+        content: { type: 'string' },
+        mode: { type: 'string', enum: ['replace', 'append'] },
+      },
+      required: ['project_id', 'content'],
+    },
+  },
+  {
+    name: 'generate_release_notes',
+    description: 'Generate compact markdown release notes from git commit history',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string' },
+        since_tag: { type: 'string', description: 'Optional git tag to compare from' },
+        max_commits: { type: 'number', description: 'Max commits (default 30, max 200)' },
+      },
+      required: ['project_id'],
+    },
+  },
+  {
     name: 'read_file',
     description: 'Read file content with optional line range',
     inputSchema: {
@@ -740,43 +970,10 @@ const TOOL_DEFS = [
       required: ['project_id'],
     },
   },
-  {
-    name: 'get_dependency_graph',
-    description: 'Extract import/require/use dependency graph across project files',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        project_id: { type: 'string' },
-        max_files: { type: 'number', description: 'Max files to scan (default 200, max 500)' },
-      },
-      required: ['project_id'],
-    },
-  },
-  {
-    name: 'get_diff_impact',
-    description: 'Analyze uncommitted git changes and find impacted dependent files (blast radius)',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        project_id: { type: 'string' },
-      },
-      required: ['project_id'],
-    },
-  },
-  {
-    name: 'inspect_tool',
-    description: 'Inspect full inputSchema of a specific MCP tool (or list compact tool summaries)',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        tool_name: { type: 'string', description: 'Optional tool name to inspect' },
-      },
-    },
-  },
 ];
 
 // --- HTTP Routes ---
-app.get('/health', (_req, res) => res.json({ ok: true }));
+app.get('/health', (_req, res) => res.json({ ok: true, version: SERVER_VERSION }));
 
 app.post('/api/tools/:name', auth, async (req, res) => {
   try {
@@ -798,7 +995,7 @@ app.post('/mcp', auth, async (req, res) => {
         id,
         result: {
           protocolVersion: '2024-11-05',
-          serverInfo: { name: 'ai-dev-sandbox', version: '1.3.0' },
+          serverInfo: { name: 'ai-dev-sandbox', version: SERVER_VERSION },
           capabilities: { tools: {} },
         },
       });
@@ -822,5 +1019,15 @@ app.post('/mcp', auth, async (req, res) => {
   }
 });
 
-await ensureDirs();
-app.listen(PORT, () => console.log(`control-plane listening on :${PORT}`));
+// --- Graceful Startup & Shutdown (Only when executed directly) ---
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  await ensureDirs();
+  const server = app.listen(PORT, () => console.log(`control-plane v${SERVER_VERSION} listening on :${PORT}`));
+  const shutdown = (signal) => {
+    console.log(`Received ${signal}, shutting down gracefully...`);
+    server.close(() => process.exit(0));
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+}
