@@ -4,11 +4,11 @@
 
 **Language-Agnostic, Token-Optimized, Production-Grade MCP Server for AI Coding Agents**
 
-[![Version](https://img.shields.io/badge/version-v1.6.1-10b981?style=for-the-badge)](https://github.com/MeSoheili/ai-dev-mcp/releases)
+[![Version](https://img.shields.io/badge/version-v1.7.0-10b981?style=for-the-badge)](https://github.com/MeSoheili/ai-dev-mcp/releases)
 [![Protocol](https://img.shields.io/badge/MCP-2024--11--05-3b82f6?style=for-the-badge)](https://modelcontextprotocol.io)
 [![Node.js](https://img.shields.io/badge/Node.js-20%2B-339933?style=for-the-badge&logo=node.js&logoColor=white)](https://nodejs.org)
 [![Docker](https://img.shields.io/badge/Docker-Sandboxed-2496ED?style=for-the-badge&logo=docker&logoColor=white)](https://www.docker.com)
-[![Tests](https://img.shields.io/badge/tests-11%2F11%20passing-brightgreen?style=for-the-badge)](./control-plane/server.test.js)
+[![Tests](https://img.shields.io/badge/tests-12%2F12%20passing-brightgreen?style=for-the-badge)](./control-plane/server.test.js)
 [![License](https://img.shields.io/badge/license-MIT-slate?style=for-the-badge)](#license)
 
 <p align="center">
@@ -22,22 +22,23 @@
 
 ## 🇺🇸 English Documentation
 
-**AI Dev MCP** is a lightweight, zero-bloat, **language-agnostic Model Context Protocol (MCP)** control plane engineered for **low-resource VPS environments** (runs smoothly on 2 vCPU / 4 GB RAM). It gives AI agents (Cursor, Claude Desktop, custom clients, etc.) an isolated, fast, and **token-efficient** software engineering workspace with built-in Git/GitHub management, L1/L2 caching, and an encrypted credential vault.
+**AI Dev MCP** is a lightweight, zero-bloat, **language-agnostic Model Context Protocol (MCP)** control plane engineered for **low-resource VPS environments** (runs smoothly on 2 vCPU / 4 GB RAM). It gives AI agents (Cursor, Claude Desktop, custom clients, etc.) an isolated, fast, and **token-efficient** software engineering workspace with built-in Git/GitHub management, L1/L2 caching, an encrypted credential vault, and **zero-reload wildcard preview subdomains**.
 
 ### ✨ Why This MCP Stands Out
 
-| Feature | Typical MCP Servers | ⚡ AI Dev MCP (`v1.6.1`) |
+| Feature | Typical MCP Servers | ⚡ AI Dev MCP (`v1.7.0`) |
 | :--- | :--- | :--- |
 | **Token Optimization** | Dumps raw logs & whole files (burns 50K+ tokens) | Deterministic compression, ANSI stripping, line deduplication, middle truncation & line-range reads (**60–90% savings**) |
 | **Codebase Exploration** | Repeatedly reads full files | `get_project_map`, `search_code`, `get_file_outline`, `get_dependency_graph`, `get_diff_impact` |
 | **Caching Strategy** | Re-scans disk on every request | **L1 In-Memory `Map` (LRU)** + **L2 Binary `v8.serialize` Disk Cache** (zero external DB) |
+| **Live Project Previews** | Manual Nginx/Caddy edits & reloads | Built-in `domain_manage` with single-level wildcard **`preview-<name>.jkey.ir`** (Cloudflare Proxied SSL safe, zero Caddy reloads) |
 | **Schema Overhead** | Bloats context with huge schemas | `inspect_tool` progressive discovery pattern |
 | **Security & Isolation** | Runs directly on host shell | Ephemeral Docker sandbox (`--network=none`, RAM/CPU/PID caps), timing-safe auth, secret redaction & path traversal guards |
 | **Secrets & CI/CD** | Hardcoded `.env` tokens | Dynamic **AES-256-GCM Encrypted Secret Vault** (`secret_set` / `secret_list` / `secret_delete`) scoped globally or per project |
 | **Git / GitHub Workflow** | Shell scripts or unsafe full access | Built-in `git_op` with ephemeral `http.extraHeader` auth (token never written to `.git/config`) and **force-push blocked** |
-| **Dependencies** | Heavy runtimes / external DBs | Minimal Express core — **all caching, rate limiting, crypto, and log rotation use built-in Node.js APIs** |
+| **Dependencies** | Heavy runtimes / external DBs | Minimal Express core — **all caching, rate limiting, crypto, preview serving, and log rotation use built-in Node.js APIs** |
 
-### 🧰 Core Tools Overview (25 Tools)
+### 🧰 Core Tools Overview (26 Tools)
 
 <details>
 <summary><strong>Click to expand full tool list</strong></summary>
@@ -58,6 +59,9 @@
 * `get_dependency_graph` — Import/require/use graph powered by **L1 RAM + L2 `v8` disk cache**
 * `get_diff_impact` — Blast-radius analysis for uncommitted git changes
 * `inspect_tool` — Progressive tool schema discovery
+
+#### Live Preview Domains (Zero-Reload Wildcard)
+* `domain_manage` — Assign, list, get URL, or remove single-level preview subdomains (`preview-<name>.jkey.ir`) pointing to a project's build directory (e.g. `dist`) with automatic SPA fallback (`index.html`).
 
 #### Sandbox Execution & Ops
 * `exec_ephemeral` — Run commands inside isolated Docker sandbox (`--rm --network=none --memory=1g --cpus=1.5 --pids-limit=128`)
@@ -97,22 +101,30 @@ HOST_WORKSPACES_DIR=/srv/ai-dev/workspaces
 DATA_DIR=/data
 LOGS_DIR=/logs
 SANDBOX_IMAGE=ai-sandbox:latest
+PREVIEW_ROOT_DOMAIN=jkey.ir
+PREVIEW_SUBDOMAIN_PREFIX=preview-
 ```
 
-#### 3. Build and start with Docker Compose
+#### 3. Configure Caddy Wildcard Preview (`preview-<name>.jkey.ir`)
+Use `caddy/Caddyfile.preview` with a single-level DNS `A` record (`*.jkey.ir` pointing to your server IP, compatible with Cloudflare orange-cloud Proxied SSL) and reload Caddy once:
+```bash
+docker compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile
+```
+
+#### 4. Build and start with Docker Compose
 ```bash
 docker compose up -d --build control-plane
 docker compose exec -T control-plane wget -qO- http://127.0.0.1:3000/health; echo ""
-# Expected: {"ok":true,"version":"1.6.1"}
+# Expected: {"ok":true,"version":"1.7.0"}
 ```
 
-#### 4. Run unit tests (11/11 passing)
+#### 5. Run unit tests (12/12 passing)
 ```bash
 docker cp ./control-plane/server.test.js ai-control-plane:/app/server.test.js
 docker compose exec -T control-plane node --test /app/server.test.js
 ```
 
-### 🔌 Usage Example (JSON-RPC)
+### 🔌 Usage Example (Assign Live Preview Domain)
 
 ```bash
 curl -X POST https://api.your-domain.com/mcp \
@@ -123,8 +135,13 @@ curl -X POST https://api.your-domain.com/mcp \
     "id": 1,
     "method": "tools/call",
     "params": {
-      "name": "get_system_stats",
-      "arguments": {}
+      "name": "domain_manage",
+      "arguments": {
+        "op": "assign",
+        "project_id": "proj_xxxxxxxxxxxx",
+        "subdomain": "my-vite-app",
+        "publish_dir": "dist"
+      }
     }
   }'
 ```
@@ -141,11 +158,12 @@ curl -X POST https://api.your-domain.com/mcp \
 
 ## 🇮🇷 مستندات فارسی
 
-**AI Dev MCP** یک کنترل‌پلین سبک، سریع، **مستقل از زبان (Language-Agnostic)** و استاندارد **Model Context Protocol (MCP)** است که به‌طور ویژه برای **سرورهای VPS کم‌مصرف** (اجرای روان روی ۲ هسته CPU و ۴ گیگابایت RAM) طراحی شده است. این سرور به ایجنت‌های هوش مصنوعی (مانند Cursor، Claude Desktop و کلاینت‌های اختصاصی) یک محیط توسعه ایزوله، امن و **به‌شدت بهینه از نظر مصرف توکن** با پشتیبانی از مدیریت Git/GitHub، کش دو سطحی و مخزن رمزنگاری‌شده کلیدها ارائه می‌دهد.
+**AI Dev MCP** یک کنترل‌پلین سبک، سریع، **مستقل از زبان (Language-Agnostic)** و استاندارد **Model Context Protocol (MCP)** است که به‌طور ویژه برای **سرورهای VPS کم‌مصرف** (اجرای روان روی ۲ هسته CPU و ۴ گیگابایت RAM) طراحی شده است. این سرور به ایجنت‌های هوش مصنوعی (مانند Cursor، Claude Desktop و کلاینت‌های اختصاصی) یک محیط توسعه ایزوله، امن و **به‌شدت بهینه از نظر مصرف توکن** با پشتیبانی از مدیریت Git/GitHub، کش دو سطحی، مخزن رمزنگاری‌شده کلیدها و **پیش‌نمایش زنده پروژه‌ها با ساب‌دامنه Wildcard** ارائه می‌دهد.
 
 ### ✨ ویژگی‌های کلیدی و برتری‌ها نسبت به MCPهای رایج
 
 * **کاهش ۶۰ تا ۹۰ درصدی مصرف توکن:** فشرده‌سازی قطعی (Deterministic) خروجی ترمینال، حذف کدهای ANSI، ادغام خطوط تکراری، کوتاه‌سازی هوشمند میانه لاگ‌های طولانی و خواندن محدوده‌ای فایل‌ها (`start_line` / `end_line`).
+* **پیش‌نمایش زنده پروژه‌ها بدون Reload کردن Caddy:** با ابزار **`domain_manage`** و الگوی تک‌سطحی **`preview-<name>.jkey.ir`** (کاملاً سازگار با رکورد `*.jkey.ir` و ابر نارنجی Cloudflare Universal SSL)، هر پروژه بیلدشده (مثل **Vite + React + TypeScript**) بلافاصله لینک زنده اختصاصی خودش را دریافت می‌کند.
 * **هوش کدبیس مستقل از زبان:** ابزارهای `get_project_map`، `search_code`، `get_file_outline`، `get_dependency_graph` و `get_diff_impact` روی پروژه‌های **Node.js، PHP، Python، Go و Rust** بدون نیاز به تنظیمات اضافه کار می‌کنند.
 * **کش دو سطحی L1 + L2 بدون دیتابیس خارجی:**
   * **L1:** حافظه داخلی Node.js (`Map` با الگوریتم LRU) برای پاسخ‌دهی آنی در درخواست‌های متوالی.
@@ -153,7 +171,7 @@ curl -X POST https://api.your-domain.com/mcp \
 * **مخزن پویای رمزنگاری‌شده (`Encrypted Secret Vault`):** هیچ توکنی هاردکد نمی‌شود! ایجنت می‌تواند با `secret_set` توکن‌های GitHub و CI/CD را به‌صورت رمزنگاری‌شده (**AES-256-GCM**) در سطح کل سیستم یا اختصاصی برای هر پروژه ذخیره و استفاده کند.
 * **مدیریت امن Git و GitHub (`git_op`):** انجام تمام کارهای روزمره (`status`، `diff`، `log`، `branch_list`، `checkout`، `add`، `commit`، `tag`، `remote_set`، `pull`، `push`) با تزریق موقت توکن از طریق `http.extraHeader` (بدون ذخیره در `.git/config`) و **مسدودسازی کامل `force push`**.
 * **امنیت و ایزوله‌سازی Production-Grade:** اجرای دستورات در کانتینر Docker موقت و بدون اینترنت (`--rm --network=none --memory=1g --cpus=1.5`)، مقایسه `timingSafeEqual` روی توکن، جلوگیری از Path Traversal، فیلتر نشت کلیدهای حساس (`redactSecrets`)، محدودیت نرخ درخواست (Rate Limit) و چرخش خودکار لاگ `audit.jsonl`.
-* **بدون وابستگی سنگین:** تمام قابلیت‌های کش، رمزنگاری، Rate Limiter و چرخش لاگ فقط با ماژول‌های داخلی Node.js پیاده‌سازی شده‌اند.
+* **بدون وابستگی سنگین:** تمام قابلیت‌های کش، رمزنگاری، Rate Limiter، سرویس‌دهی استاتیک پیش‌نمایش و چرخش لاگ فقط با ماژول‌های داخلی Node.js پیاده‌سازی شده‌اند.
 
 ### 🚀 راهنمای نصب و راه‌اندازی سریع
 
@@ -173,16 +191,24 @@ HOST_WORKSPACES_DIR=/srv/ai-dev/workspaces
 DATA_DIR=/data
 LOGS_DIR=/logs
 SANDBOX_IMAGE=ai-sandbox:latest
+PREVIEW_ROOT_DOMAIN=jkey.ir
+PREVIEW_SUBDOMAIN_PREFIX=preview-
 ```
 
-#### ۳. بیلد و اجرا با Docker Compose
+#### ۳. تنظیم یک‌باره Caddy برای ساب‌دامنه Wildcard (`preview-<name>.jkey.ir`)
+محتوای فایل `caddy/Caddyfile.preview` را در `caddy/Caddyfile` قرار داده و یک‌بار Caddy را Reload کنید:
+```bash
+docker compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile
+```
+
+#### ۴. بیلد و اجرا با Docker Compose
 ```bash
 docker compose up -d --build control-plane
 docker compose exec -T control-plane wget -qO- http://127.0.0.1:3000/health; echo ""
-# خروجی مورد انتظار: {"ok":true,"version":"1.6.1"}
+# خروجی مورد انتظار: {"ok":true,"version":"1.7.0"}
 ```
 
-#### ۴. اجرای تست‌های یونیت (۱۱ تست موفق)
+#### ۵. اجرای تست‌های یونیت (۱۲ تست موفق)
 ```bash
 docker cp ./control-plane/server.test.js ai-control-plane:/app/server.test.js
 docker compose exec -T control-plane node --test /app/server.test.js
@@ -201,10 +227,12 @@ curl -X POST https://api.your-domain.com/mcp \
     "id": 1,
     "method": "tools/call",
     "params": {
-      "name": "create_project",
+      "name": "domain_manage",
       "arguments": {
-        "name": "my-app",
-        "stack": "fullstack"
+        "op": "assign",
+        "project_id": "proj_xxxxxxxxxxxx",
+        "subdomain": "my-vite-app",
+        "publish_dir": "dist"
       }
     }
   }'
