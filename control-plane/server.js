@@ -2,22 +2,28 @@ import express from 'express';
 import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
+import v8 from 'v8';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { fileURLToPath } from 'url';
 
 const execFileAsync = promisify(execFile);
 
-const SERVER_VERSION = '1.4.0';
+const SERVER_VERSION = '1.5.0';
 const PORT = Number(process.env.PORT || 3000);
 const WORKSPACES_DIR = process.env.WORKSPACES_DIR || '/workspaces';
 const HOST_WORKSPACES_DIR = process.env.HOST_WORKSPACES_DIR || '/srv/ai-dev/workspaces';
 const DATA_DIR = process.env.DATA_DIR || '/data';
+const CACHE_DIR = path.join(DATA_DIR, 'cache');
 const LOGS_DIR = process.env.LOGS_DIR || '/logs';
 const API_TOKEN = process.env.API_TOKEN || '';
 const SANDBOX_IMAGE = process.env.SANDBOX_IMAGE || 'ai-sandbox:latest';
 const PROJECTS_DB = path.join(DATA_DIR, 'projects.json');
 const MEMORY_REL_PATH = path.join('.ai', 'context.md');
+const AUDIT_MAX_BYTES = Number(process.env.AUDIT_MAX_BYTES || 5 * 1024 * 1024);
+const RATE_LIMIT_WINDOW_MS = Number(process.env.RATE_LIMIT_WINDOW_MS || 60 * 1000);
+const RATE_LIMIT_MAX = Number(process.env.RATE_LIMIT_MAX || 60);
+const MAX_MEM_CACHE_PROJECTS = Number(process.env.MAX_MEM_CACHE_PROJECTS || 50);
 
 export const app = express();
 app.disable('x-powered-by');
@@ -220,8 +226,34 @@ export function extractOutline(content) {
   return outline;
 }
 
-// --- Phase 3: Dependency Graph, Diff Impact & Progressive Tool Discovery ---
+// --- Phase 3 & Phase 5: Dependency Graph with L1 (Map LRU) + L2 (v8 Disk) Cache ---
 const CODE_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.php', '.py', '.go', '.rs']);
+
+// L1 in-memory cache: projectId -> { [relPath]: { mtimeMs, size, imports } }
+const graphMemCache = new Map();
+
+function getMemGraphCache(projectId) {
+  if (!graphMemCache.has(projectId)) return null;
+  const data = graphMemCache.get(projectId);
+  // Refresh insertion order (LRU behavior)
+  graphMemCache.delete(projectId);
+  graphMemCache.set(projectId, data);
+  return data;
+}
+
+function setMemGraphCache(projectId, data) {
+  if (graphMemCache.has(projectId)) graphMemCache.delete(projectId);
+  graphMemCache.set(projectId, data);
+  if (graphMemCache.size > MAX_MEM_CACHE_PROJECTS) {
+    const oldestKey = graphMemCache.keys().next().value;
+    graphMemCache.delete(oldestKey);
+  }
+}
+
+export function clearGraphCache(projectId) {
+  if (projectId) graphMemCache.delete(projectId);
+  else graphMemCache.clear();
+}
 
 export function extractImports(content, ext) {
   const deps = new Set();
@@ -256,10 +288,31 @@ export function extractImports(content, ext) {
   return [...deps];
 }
 
-export async function buildDependencyGraph(baseDir, { maxFiles = 200 } = {}) {
+export async function buildDependencyGraph(baseDir, { maxFiles = 200, projectId = null } = {}) {
+  const cacheFile = projectId ? path.join(CACHE_DIR, `${projectId}.graph.v8`) : null;
+  let cachedFiles = projectId ? getMemGraphCache(projectId) : null;
+  let cacheSource = cachedFiles ? 'memory' : 'none';
+
+  if (!cachedFiles && cacheFile) {
+    try {
+      const buf = await fs.readFile(cacheFile);
+      const parsed = v8.deserialize(buf);
+      if (parsed && typeof parsed === 'object') {
+        cachedFiles = parsed;
+        cacheSource = 'disk';
+        setMemGraphCache(projectId, parsed);
+      }
+    } catch {
+      cachedFiles = {};
+    }
+  }
+  if (!cachedFiles) cachedFiles = {};
+
+  const nextCache = {};
   const graph = {};
   const reverse = {};
   let fileCount = 0;
+  let cacheHits = 0;
 
   async function walk(dir) {
     if (fileCount >= maxFiles) return;
@@ -278,18 +331,34 @@ export async function buildDependencyGraph(baseDir, { maxFiles = 200 } = {}) {
       } else {
         const ext = path.extname(entry.name).toLowerCase();
         if (!CODE_EXTS.has(ext)) continue;
-        let content;
+        let stat;
         try {
-          const stat = await fs.stat(full);
+          stat = await fs.stat(full);
           if (!stat.isFile() || stat.size > 512 * 1024) continue;
-          content = await fs.readFile(full, 'utf8');
         } catch {
           continue;
         }
-        if (content.includes('\0')) continue;
-        fileCount++;
+
         const rel = path.relative(baseDir, full);
-        const imports = extractImports(content, ext);
+        const prev = cachedFiles[rel];
+        let imports;
+
+        if (prev && prev.mtimeMs === stat.mtimeMs && prev.size === stat.size) {
+          imports = prev.imports;
+          cacheHits++;
+        } else {
+          let content;
+          try {
+            content = await fs.readFile(full, 'utf8');
+          } catch {
+            continue;
+          }
+          if (content.includes('\0')) continue;
+          imports = extractImports(content, ext);
+        }
+
+        fileCount++;
+        nextCache[rel] = { mtimeMs: stat.mtimeMs, size: stat.size, imports };
         graph[rel] = imports;
         for (const dep of imports) {
           if (!reverse[dep]) reverse[dep] = [];
@@ -300,7 +369,23 @@ export async function buildDependencyGraph(baseDir, { maxFiles = 200 } = {}) {
   }
 
   await walk(baseDir);
-  return { fileCount, truncated: fileCount >= maxFiles, graph, reverse };
+
+  if (projectId) {
+    setMemGraphCache(projectId, nextCache);
+  }
+
+  if (cacheFile) {
+    try {
+      await fs.mkdir(CACHE_DIR, { recursive: true });
+      const tmp = `${cacheFile}.${crypto.randomUUID()}.tmp`;
+      await fs.writeFile(tmp, v8.serialize(nextCache));
+      await fs.rename(tmp, cacheFile);
+    } catch {
+      // Cache write failure should not block tool execution
+    }
+  }
+
+  return { fileCount, cacheHits, cacheSource, truncated: fileCount >= maxFiles, graph, reverse };
 }
 
 // --- Phase 4: Persistent Memory & Release Notes Helpers ---
@@ -315,6 +400,41 @@ function parseGitStatusPorcelain(statusOut) {
     if (filePart) files.add(filePart);
   }
   return [...files];
+}
+
+// --- Phase 5: Rate Limiter & Audit Log Rotation (Zero-Dependency) ---
+const rateBuckets = new Map();
+
+export function rateLimitMiddleware(req, res, next) {
+  const key = req.headers.authorization || req.ip || 'anonymous';
+  const now = Date.now();
+  let bucket = rateBuckets.get(key);
+  if (!bucket || now - bucket.start >= RATE_LIMIT_WINDOW_MS) {
+    bucket = { start: now, count: 0 };
+    rateBuckets.set(key, bucket);
+  }
+  bucket.count++;
+  res.setHeader('X-RateLimit-Limit', String(RATE_LIMIT_MAX));
+  res.setHeader('X-RateLimit-Remaining', String(Math.max(0, RATE_LIMIT_MAX - bucket.count)));
+  if (bucket.count > RATE_LIMIT_MAX) {
+    return res.status(429).json({ error: 'Too many requests' });
+  }
+  next();
+}
+
+export function resetRateLimiter() {
+  rateBuckets.clear();
+}
+
+async function rotateLogIfNeeded(logPath) {
+  try {
+    const stat = await fs.stat(logPath);
+    if (stat.size >= AUDIT_MAX_BYTES) {
+      await fs.rename(logPath, `${logPath}.1`);
+    }
+  } catch {
+    // Log file does not exist yet
+  }
 }
 
 // --- Auth & Safe Helpers ---
@@ -339,6 +459,7 @@ function auth(req, res, next) {
 export async function ensureDirs() {
   await fs.mkdir(WORKSPACES_DIR, { recursive: true });
   await fs.mkdir(DATA_DIR, { recursive: true });
+  await fs.mkdir(CACHE_DIR, { recursive: true });
   await fs.mkdir(LOGS_DIR, { recursive: true });
   try {
     await fs.access(PROJECTS_DB);
@@ -378,8 +499,10 @@ export function resolveSafePath(projectId, relPath = '.') {
 
 async function appendAudit(entry) {
   try {
+    const logPath = path.join(LOGS_DIR, 'audit.jsonl');
+    await rotateLogIfNeeded(logPath);
     const line = JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n';
-    await fs.appendFile(path.join(LOGS_DIR, 'audit.jsonl'), line, 'utf8');
+    await fs.appendFile(logPath, line, 'utf8');
   } catch {
     // Audit logging must not crash the request path
   }
@@ -424,6 +547,7 @@ export async function runTool(name, args = {}) {
     case 'delete_project': {
       const { base } = resolveSafePath(args.project_id, '.');
       await fs.rm(base, { recursive: true, force: true });
+      clearGraphCache(args.project_id);
       const db = await loadDb();
       db.projects = db.projects.filter((p) => p.id !== args.project_id);
       await saveDb(db);
@@ -484,10 +608,15 @@ export async function runTool(name, args = {}) {
     case 'get_dependency_graph': {
       const { base } = resolveSafePath(args.project_id, '.');
       const maxFiles = Math.min(Math.max(Number(args.max_files || 200), 10), 500);
-      const { fileCount, truncated, graph } = await buildDependencyGraph(base, { maxFiles });
+      const { fileCount, cacheHits, cacheSource, truncated, graph } = await buildDependencyGraph(base, {
+        maxFiles,
+        projectId: args.project_id,
+      });
       return {
         project_id: args.project_id,
         files_scanned: fileCount,
+        cache_hits: cacheHits,
+        cache_source: cacheSource,
         truncated,
         dependencies: graph,
       };
@@ -512,7 +641,7 @@ export async function runTool(name, args = {}) {
         };
       }
 
-      const { reverse } = await buildDependencyGraph(base, { maxFiles: 200 });
+      const { reverse } = await buildDependencyGraph(base, { maxFiles: 200, projectId: args.project_id });
       const impacted = new Set();
 
       for (const file of changedFiles) {
@@ -835,7 +964,7 @@ export const TOOL_DEFS = [
   },
   {
     name: 'get_dependency_graph',
-    description: 'Extract import/require/use dependency graph across project files',
+    description: 'Extract import/require/use dependency graph with L1 RAM + L2 v8 disk cache',
     inputSchema: {
       type: 'object',
       properties: {
@@ -975,7 +1104,7 @@ export const TOOL_DEFS = [
 // --- HTTP Routes ---
 app.get('/health', (_req, res) => res.json({ ok: true, version: SERVER_VERSION }));
 
-app.post('/api/tools/:name', auth, async (req, res) => {
+app.post('/api/tools/:name', auth, rateLimitMiddleware, async (req, res) => {
   try {
     const result = await runTool(req.params.name, req.body || {});
     await appendAudit({ tool: req.params.name, ok: true });
@@ -986,7 +1115,7 @@ app.post('/api/tools/:name', auth, async (req, res) => {
   }
 });
 
-app.post('/mcp', auth, async (req, res) => {
+app.post('/mcp', auth, rateLimitMiddleware, async (req, res) => {
   const { id, method, params } = req.body || {};
   try {
     if (method === 'initialize') {

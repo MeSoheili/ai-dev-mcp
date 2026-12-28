@@ -17,6 +17,9 @@ const {
   extractOutline,
   extractImports,
   resolveSafePath,
+  clearGraphCache,
+  rateLimitMiddleware,
+  resetRateLimiter,
   ensureDirs,
   runTool,
 } = await import('./server.js');
@@ -88,4 +91,62 @@ test('End-to-end project lifecycle, Phase 4 memory, and inspect_tool', async () 
 
   const del = await runTool('delete_project', { project_id: proj.id });
   assert.equal(del.deleted, proj.id);
+});
+
+test('Phase 5: L1 memory + L2 v8 disk cache for get_dependency_graph', async () => {
+  const proj = await runTool('create_project', { name: 'cache-test', stack: 'node' });
+  await runTool('write_file', {
+    project_id: proj.id,
+    path: 'src/a.js',
+    content: "import { b } from './b.js';\nexport const a = 1;\n",
+  });
+  await runTool('write_file', {
+    project_id: proj.id,
+    path: 'src/b.js',
+    content: 'export const b = 2;\n',
+  });
+
+  // First call builds cache from scratch
+  const first = await runTool('get_dependency_graph', { project_id: proj.id });
+  assert.equal(first.cache_source, 'none');
+  assert.equal(first.cache_hits, 0);
+  assert.ok(first.files_scanned >= 2);
+
+  // Second call hits L1 in-memory Map cache
+  const second = await runTool('get_dependency_graph', { project_id: proj.id });
+  assert.equal(second.cache_source, 'memory');
+  assert.equal(second.cache_hits, first.files_scanned);
+
+  // Clear L1 cache -> third call loads from L2 v8 disk cache
+  clearGraphCache(proj.id);
+  const third = await runTool('get_dependency_graph', { project_id: proj.id });
+  assert.equal(third.cache_source, 'disk');
+  assert.equal(third.cache_hits, first.files_scanned);
+
+  await runTool('delete_project', { project_id: proj.id });
+});
+
+test('Phase 5: rateLimitMiddleware enforces request quota', () => {
+  resetRateLimiter();
+  const makeReq = () => ({ headers: { authorization: 'Bearer client-1' }, ip: '127.0.0.1' });
+  const makeRes = () => ({
+    statusCode: 200,
+    headers: {},
+    body: null,
+    setHeader(k, v) { this.headers[k] = v; },
+    status(c) { this.statusCode = c; return this; },
+    json(b) { this.body = b; return this; },
+  });
+
+  let passed = 0;
+  for (let i = 0; i < 60; i++) {
+    rateLimitMiddleware(makeReq(), makeRes(), () => { passed++; });
+  }
+  assert.equal(passed, 60);
+
+  const blockedRes = makeRes();
+  let blockedNext = false;
+  rateLimitMiddleware(makeReq(), blockedRes, () => { blockedNext = true; });
+  assert.equal(blockedNext, false);
+  assert.equal(blockedRes.statusCode, 429);
 });
