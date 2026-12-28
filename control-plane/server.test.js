@@ -150,3 +150,64 @@ test('Phase 5: rateLimitMiddleware enforces request quota', () => {
   assert.equal(blockedNext, false);
   assert.equal(blockedRes.statusCode, 429);
 });
+
+test('Phase 6: cache/log management and get_system_stats', async () => {
+  const proj = await runTool('create_project', { name: 'stats-test', stack: 'node' });
+  await runTool('write_file', { project_id: proj.id, path: 'index.js', content: 'export const ok = true;\n' });
+  await runTool('get_dependency_graph', { project_id: proj.id });
+
+  const stats = await runTool('get_system_stats', {});
+  assert.equal(stats.version, '1.6.1');
+  assert.ok(stats.l1_cache_projects >= 1);
+
+  const cleared = await runTool('clear_cache', { project_id: proj.id });
+  assert.equal(cleared.cleared, 'project');
+
+  const clearedLogs = await runTool('clear_logs', { project_id: proj.id });
+  assert.equal(clearedLogs.cleared_logs, proj.id);
+
+  await runTool('delete_project', { project_id: proj.id });
+});
+
+test('Phase 6: git_op supports local workflow and blocks force push', async () => {
+  const proj = await runTool('create_project', { name: 'git-test', stack: 'node' });
+  await runTool('write_file', { project_id: proj.id, path: 'README.md', content: '# Test\n' });
+
+  await runTool('git_op', { project_id: proj.id, op: 'add', files: ['README.md'] });
+  const commit = await runTool('git_op', { project_id: proj.id, op: 'commit', message: 'feat: add readme' });
+  assert.equal(commit.op, 'commit');
+
+  const log = await runTool('git_op', { project_id: proj.id, op: 'log', limit: 5 });
+  assert.ok(log.stdout.includes('feat: add readme'));
+
+  await assert.rejects(
+    () => runTool('git_op', { project_id: proj.id, op: 'push', branch: 'main', force: true }),
+    /Force push is blocked/
+  );
+
+  await runTool('delete_project', { project_id: proj.id });
+});
+
+test('Phase 6.1: dynamic encrypted secret vault (set, list, delete)', async () => {
+  const proj = await runTool('create_project', { name: 'vault-test', stack: 'node' });
+
+  const setRes = await runTool('secret_set', {
+    key: 'GITHUB_TOKEN',
+    value: 'ghp_dynamic_test_token_1234567890',
+    project_id: proj.id,
+  });
+  assert.equal(setRes.stored, true);
+  assert.equal(setRes.scope, `project:${proj.id}`);
+
+  const listRes = await runTool('secret_list', { project_id: proj.id });
+  assert.ok(listRes.project_keys.includes('GITHUB_TOKEN'));
+
+  // Ensure raw secret is NOT stored in plaintext on disk
+  const rawVault = await fs.readFile(path.join(process.env.DATA_DIR, 'secrets.enc.json'), 'utf8');
+  assert.ok(!rawVault.includes('ghp_dynamic_test_token_1234567890'));
+
+  const delRes = await runTool('secret_delete', { key: 'GITHUB_TOKEN', project_id: proj.id });
+  assert.equal(delRes.deleted, true);
+
+  await runTool('delete_project', { project_id: proj.id });
+});

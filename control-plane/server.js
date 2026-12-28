@@ -8,8 +8,7 @@ import { promisify } from 'util';
 import { fileURLToPath } from 'url';
 
 const execFileAsync = promisify(execFile);
-
-const SERVER_VERSION = '1.5.0';
+const SERVER_VERSION = '1.6.1';
 const PORT = Number(process.env.PORT || 3000);
 const WORKSPACES_DIR = process.env.WORKSPACES_DIR || '/workspaces';
 const HOST_WORKSPACES_DIR = process.env.HOST_WORKSPACES_DIR || '/srv/ai-dev/workspaces';
@@ -19,6 +18,7 @@ const LOGS_DIR = process.env.LOGS_DIR || '/logs';
 const API_TOKEN = process.env.API_TOKEN || '';
 const SANDBOX_IMAGE = process.env.SANDBOX_IMAGE || 'ai-sandbox:latest';
 const PROJECTS_DB = path.join(DATA_DIR, 'projects.json');
+const SECRETS_DB = path.join(DATA_DIR, 'secrets.enc.json');
 const MEMORY_REL_PATH = path.join('.ai', 'context.md');
 const AUDIT_MAX_BYTES = Number(process.env.AUDIT_MAX_BYTES || 5 * 1024 * 1024);
 const RATE_LIMIT_WINDOW_MS = Number(process.env.RATE_LIMIT_WINDOW_MS || 60 * 1000);
@@ -435,6 +435,76 @@ async function rotateLogIfNeeded(logPath) {
   } catch {
     // Log file does not exist yet
   }
+}
+
+// --- Phase 6: Scoped Git/GitHub Ops & Cache/Log Management ---
+const SAFE_GIT_REF_RE = /^[A-Za-z0-9._/\-]{1,120}$/;
+
+function assertSafeGitRef(ref, label = 'ref') {
+  const val = String(ref || '').trim();
+  if (!val || !SAFE_GIT_REF_RE.test(val) || val.includes('..') || val.startsWith('-')) {
+    throw new Error(`Invalid git ${label}: ${val}`);
+  }
+  return val;
+}
+
+function buildGitAuthArgs(token) {
+  const tok = String(token || '').trim();
+  if (!tok) return [];
+  const basic = Buffer.from(`x-access-token:${tok}`).toString('base64');
+  return ['-c', `http.extraHeader=AUTHORIZATION: basic ${basic}`];
+}
+
+// --- Phase 6.1: Dynamic Encrypted Credential Vault (AES-256-GCM) ---
+function getVaultKey() {
+  const master = process.env.VAULT_KEY || process.env.API_TOKEN || API_TOKEN;
+  if (!master) throw new Error('API_TOKEN or VAULT_KEY is required for secret vault');
+  return crypto.createHash('sha256').update(String(master)).digest();
+}
+
+function encryptSecret(plainText) {
+  const key = getVaultKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(String(plainText), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('base64')}:${tag.toString('base64')}:${encrypted.toString('base64')}`;
+}
+
+function decryptSecret(payload) {
+  const [ivB64, tagB64, dataB64] = String(payload || '').split(':');
+  if (!ivB64 || !tagB64 || !dataB64) throw new Error('Malformed encrypted secret');
+  const key = getVaultKey();
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivB64, 'base64'));
+  decipher.setAuthTag(Buffer.from(tagB64, 'base64'));
+  const decrypted = Buffer.concat([decipher.update(Buffer.from(dataB64, 'base64')), decipher.final()]);
+  return decrypted.toString('utf8');
+}
+
+async function loadSecretsDb() {
+  try {
+    const raw = await fs.readFile(SECRETS_DB, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : { global: {}, projects: {} };
+  } catch {
+    return { global: {}, projects: {} };
+  }
+}
+
+async function saveSecretsDb(db) {
+  const tmp = `${SECRETS_DB}.${crypto.randomUUID()}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(db, null, 2), 'utf8');
+  await fs.rename(tmp, SECRETS_DB);
+}
+
+async function getSecretValue(keyName, projectId = null) {
+  const db = await loadSecretsDb();
+  const enc =
+    (projectId && db.projects?.[projectId]?.[keyName]) ||
+    db.global?.[keyName] ||
+    null;
+  if (!enc) return null;
+  return decryptSecret(enc);
 }
 
 // --- Auth & Safe Helpers ---
@@ -879,6 +949,223 @@ export async function runTool(name, args = {}) {
       }
     }
 
+    // --- Phase 6: Cache, Log & System Management ---
+    case 'clear_cache': {
+      const projectId = args.project_id ? String(args.project_id).trim() : null;
+      if (projectId) {
+        resolveSafePath(projectId, '.');
+        clearGraphCache(projectId);
+        const cacheFile = path.join(CACHE_DIR, `${projectId}.graph.v8`);
+        await fs.rm(cacheFile, { force: true });
+        return { cleared: 'project', project_id: projectId };
+      }
+      clearGraphCache();
+      await fs.rm(CACHE_DIR, { recursive: true, force: true });
+      await fs.mkdir(CACHE_DIR, { recursive: true });
+      return { cleared: 'all' };
+    }
+
+    case 'clear_logs': {
+      const { project_id } = args;
+      resolveSafePath(project_id, '.');
+      const logPath = path.join(LOGS_DIR, `${project_id}.log`);
+      await fs.rm(logPath, { force: true });
+      return { cleared_logs: project_id };
+    }
+
+    case 'get_system_stats': {
+      const mem = process.memoryUsage();
+      const db = await loadDb();
+      let diskCacheFiles = 0;
+      try {
+        const entries = await fs.readdir(CACHE_DIR);
+        diskCacheFiles = entries.filter((f) => f.endsWith('.graph.v8')).length;
+      } catch {
+        diskCacheFiles = 0;
+      }
+      return {
+        version: SERVER_VERSION,
+        uptime_seconds: Math.round(process.uptime()),
+        projects_count: db.projects.length,
+        l1_cache_projects: graphMemCache.size,
+        l1_cache_max: MAX_MEM_CACHE_PROJECTS,
+        l2_disk_cache_files: diskCacheFiles,
+        memory_mb: {
+          rss: Math.round(mem.rss / 1024 / 1024),
+          heap_used: Math.round(mem.heapUsed / 1024 / 1024),
+          heap_total: Math.round(mem.heapTotal / 1024 / 1024),
+        },
+        rate_limit_buckets: rateBuckets.size,
+      };
+    }
+
+    // --- Phase 6: Safe Git & GitHub Repository Management ---
+    case 'git_op': {
+      const { base } = resolveSafePath(args.project_id, '.');
+      const op = String(args.op || '').trim();
+      const remote = assertSafeGitRef(args.remote || 'origin', 'remote');
+      const resolvedToken =
+        args.github_token ||
+        (await getSecretValue('GITHUB_TOKEN', args.project_id)) ||
+        process.env.GITHUB_TOKEN ||
+        '';
+      const authArgs = buildGitAuthArgs(resolvedToken);
+      const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+
+      const runGit = async (gitArgs, useAuth = false) => {
+        const fullArgs = useAuth && authArgs.length ? [...authArgs, ...gitArgs] : gitArgs;
+        const { stdout, stderr } = await execFileAsync('git', fullArgs, {
+          cwd: base,
+          env: gitEnv,
+          timeout: 30000,
+          maxBuffer: 2 * 1024 * 1024,
+        });
+        return {
+          stdout: compressOutput(stdout, { raw: Boolean(args.raw) }),
+          stderr: compressOutput(stderr, { raw: Boolean(args.raw) }),
+        };
+      };
+
+      switch (op) {
+        case 'status': {
+          const res = await runGit(['status', '--short', '--branch']);
+          return { op, ...res };
+        }
+        case 'diff': {
+          const diffArgs = ['diff'];
+          if (args.staged) diffArgs.push('--staged');
+          if (args.path) {
+            resolveSafePath(args.project_id, args.path);
+            diffArgs.push('--', args.path);
+          }
+          const res = await runGit(diffArgs);
+          return { op, ...res };
+        }
+        case 'log': {
+          const limit = Math.min(Math.max(Number(args.limit || 20), 1), 100);
+          const res = await runGit(['log', `-n`, String(limit), '--oneline', '--decorate']);
+          return { op, ...res };
+        }
+        case 'branch_list': {
+          const res = await runGit(['branch', '-a']);
+          return { op, ...res };
+        }
+        case 'checkout': {
+          const branch = assertSafeGitRef(args.branch, 'branch');
+          const checkoutArgs = args.create ? ['checkout', '-b', branch] : ['checkout', branch];
+          const res = await runGit(checkoutArgs);
+          return { op, branch, ...res };
+        }
+        case 'add': {
+          const targets = Array.isArray(args.files) && args.files.length ? args.files : ['.'];
+          for (const f of targets) {
+            if (f !== '.') resolveSafePath(args.project_id, f);
+          }
+          const res = await runGit(['add', '--', ...targets]);
+          return { op, files: targets, ...res };
+        }
+        case 'commit': {
+          const message = String(args.message || '').trim();
+          if (!message) throw new Error('commit message is required');
+          const authorName = String(args.author_name || 'AI Dev MCP').trim().slice(0, 80);
+          const authorEmail = String(args.author_email || 'mcp@local.dev').trim().slice(0, 120);
+          const res = await runGit([
+            '-c', `user.name=${authorName}`,
+            '-c', `user.email=${authorEmail}`,
+            'commit', '-m', message,
+          ]);
+          return { op, message, ...res };
+        }
+        case 'tag': {
+          const tag = assertSafeGitRef(args.tag, 'tag');
+          const message = String(args.message || tag).trim();
+          const res = await runGit(['tag', '-a', tag, '-m', message]);
+          return { op, tag, ...res };
+        }
+        case 'remote_set': {
+          const url = String(args.url || '').trim();
+          if (!/^https:\/\/[A-Za-z0-9._\-\/:]+$/.test(url)) {
+            throw new Error('Only clean https:// remote URLs without embedded credentials are allowed');
+          }
+          try {
+            await runGit(['remote', 'set-url', remote, url]);
+          } catch {
+            await runGit(['remote', 'add', remote, url]);
+          }
+          return { op, remote, url };
+        }
+        case 'pull': {
+          const branch = args.branch ? assertSafeGitRef(args.branch, 'branch') : null;
+          const pullArgs = branch ? ['pull', remote, branch] : ['pull', remote];
+          const res = await runGit(pullArgs, true);
+          return { op, remote, branch, ...res };
+        }
+        case 'push': {
+          if (args.force) {
+            throw new Error('Force push is blocked for safety');
+          }
+          const branch = assertSafeGitRef(args.branch, 'branch');
+          const pushArgs = ['push', remote, branch];
+          if (args.set_upstream) pushArgs.splice(1, 0, '-u');
+          if (args.tags) pushArgs.push('--tags');
+          const res = await runGit(pushArgs, true);
+          return { op, remote, branch, ...res };
+        }
+        default:
+          throw new Error(`Unsupported git op: ${op}`);
+      }
+    }
+
+    // --- Phase 6.1: Dynamic Secret Vault Tools ---
+    case 'secret_set': {
+      const keyName = String(args.key || '').trim();
+      if (!/^[A-Z0-9_]{2,64}$/.test(keyName)) {
+        throw new Error('Invalid secret key (use UPPER_SNAKE_CASE, 2-64 chars)');
+      }
+      const value = String(args.value ?? '');
+      if (!value) throw new Error('secret value is required');
+      const projectId = args.project_id ? String(args.project_id).trim() : null;
+      if (projectId) resolveSafePath(projectId, '.');
+
+      const db = await loadSecretsDb();
+      if (!db.global) db.global = {};
+      if (!db.projects) db.projects = {};
+      const encrypted = encryptSecret(value);
+
+      if (projectId) {
+        if (!db.projects[projectId]) db.projects[projectId] = {};
+        db.projects[projectId][keyName] = encrypted;
+      } else {
+        db.global[keyName] = encrypted;
+      }
+      await saveSecretsDb(db);
+      return { stored: true, key: keyName, scope: projectId ? `project:${projectId}` : 'global' };
+    }
+
+    case 'secret_list': {
+      const projectId = args.project_id ? String(args.project_id).trim() : null;
+      if (projectId) resolveSafePath(projectId, '.');
+      const db = await loadSecretsDb();
+      return {
+        global_keys: Object.keys(db.global || {}),
+        project_keys: projectId ? Object.keys(db.projects?.[projectId] || {}) : [],
+      };
+    }
+
+    case 'secret_delete': {
+      const keyName = String(args.key || '').trim();
+      const projectId = args.project_id ? String(args.project_id).trim() : null;
+      if (projectId) resolveSafePath(projectId, '.');
+      const db = await loadSecretsDb();
+      if (projectId && db.projects?.[projectId]) {
+        delete db.projects[projectId][keyName];
+      } else if (db.global) {
+        delete db.global[keyName];
+      }
+      await saveSecretsDb(db);
+      return { deleted: true, key: keyName, scope: projectId ? `project:${projectId}` : 'global' };
+    }
+
     default:
       throw new Error(`Unknown tool: ${name}`);
   }
@@ -1097,6 +1384,96 @@ export const TOOL_DEFS = [
         lines: { type: 'number' },
       },
       required: ['project_id'],
+    },
+  },
+  {
+    name: 'clear_cache',
+    description: 'Clear L1 RAM and L2 v8 disk graph cache (for one project or all)',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string', description: 'Optional project_id; omit to clear all' },
+      },
+    },
+  },
+  {
+    name: 'clear_logs',
+    description: 'Clear execution log file for a project',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string' },
+      },
+      required: ['project_id'],
+    },
+  },
+  {
+    name: 'get_system_stats',
+    description: 'Get MCP server memory, uptime, cache, and project statistics',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'git_op',
+    description: 'Safe local & GitHub git operations (status, diff, log, branch_list, checkout, add, commit, tag, remote_set, pull, push; force push blocked, token never saved)',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string' },
+        op: {
+          type: 'string',
+          enum: ['status', 'diff', 'log', 'branch_list', 'checkout', 'add', 'commit', 'tag', 'remote_set', 'pull', 'push'],
+        },
+        branch: { type: 'string' },
+        create: { type: 'boolean' },
+        files: { type: 'array', items: { type: 'string' } },
+        path: { type: 'string' },
+        staged: { type: 'boolean' },
+        message: { type: 'string' },
+        tag: { type: 'string' },
+        remote: { type: 'string' },
+        url: { type: 'string' },
+        set_upstream: { type: 'boolean' },
+        tags: { type: 'boolean' },
+        limit: { type: 'number' },
+        github_token: { type: 'string', description: 'Optional ephemeral token for pull/push (never persisted)' },
+        raw: { type: 'boolean' },
+      },
+      required: ['project_id', 'op'],
+    },
+  },
+  {
+    name: 'secret_set',
+    description: 'Store an encrypted credential (AES-256-GCM) dynamically for global or project CI/CD use (e.g. GITHUB_TOKEN)',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        key: { type: 'string', description: 'UPPER_SNAKE_CASE key name (e.g. GITHUB_TOKEN)' },
+        value: { type: 'string', description: 'Secret value (encrypted at rest, never logged)' },
+        project_id: { type: 'string', description: 'Optional project_id to scope the secret' },
+      },
+      required: ['key', 'value'],
+    },
+  },
+  {
+    name: 'secret_list',
+    description: 'List stored credential key names (values are never returned)',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string', description: 'Optional project_id' },
+      },
+    },
+  },
+  {
+    name: 'secret_delete',
+    description: 'Delete a stored credential from the encrypted vault',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        key: { type: 'string' },
+        project_id: { type: 'string', description: 'Optional project_id' },
+      },
+      required: ['key'],
     },
   },
 ];
