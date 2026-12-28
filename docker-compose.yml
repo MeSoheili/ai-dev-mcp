@@ -1,0 +1,42 @@
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: ai-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./caddy/certs:/etc/caddy/certs:ro
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - ai_net
+
+  control-plane:
+    build: ./control-plane
+    container_name: ai-control-plane
+    restart: unless-stopped
+    environment:
+      - PORT=3000
+      - WORKSPACES_DIR=/workspaces
+      - DB_PATH=/data/state.sqlite
+      - API_TOKEN=771f3261f37c9df36aa2d1cd7992ea0cd2d16ee96f5238af719dd5e9b85fcfaa
+    volumes:
+      - ./workspaces:/workspaces
+      - ./data:/data
+      - ./logs:/logs
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - ai_net
+    mem_limit: 512m
+    cpus: 0.5
+
+networks:
+  ai_net:
+    driver: bridge
+
+volumes:
+  caddy_data:
+  caddy_config:

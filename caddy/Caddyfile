@@ -1,0 +1,8 @@
+jkey.ir, api.jkey.ir {
+    tls /etc/caddy/certs/origin.pem /etc/caddy/certs/origin.key
+    @api host api.jkey.ir
+    handle @api {
+        reverse_proxy control-plane:3000
+    }
+    respond "AI Dev Sandbox Ready" 200
+}

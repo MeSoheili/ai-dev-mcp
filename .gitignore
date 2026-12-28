@@ -1,0 +1,15 @@
+# Secrets & Env
+.env
+*.key
+*.pem
+caddy/certs/
+
+# Runtime data & logs
+logs/
+data/
+workspaces/
+test1.sh
+
+# Dependencies & OS
+node_modules/
+.DS_Store

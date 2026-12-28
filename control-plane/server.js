@@ -1,0 +1,256 @@
+import express from 'express';
+import fs from 'fs/promises';
+import path from 'path';
+import crypto from 'crypto';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
+
+const execFileAsync = promisify(execFile);
+
+const PORT = Number(process.env.PORT || 3000);
+const WORKSPACES_DIR = process.env.WORKSPACES_DIR || '/workspaces';
+const HOST_WORKSPACES_DIR = process.env.HOST_WORKSPACES_DIR || '/srv/ai-dev/workspaces';
+const DATA_DIR = '/data';
+const LOGS_DIR = '/logs';
+const API_TOKEN = process.env.API_TOKEN || '';
+const SANDBOX_IMAGE = process.env.SANDBOX_IMAGE || 'ai-sandbox:latest';
+const PROJECTS_DB = path.join(DATA_DIR, 'projects.json');
+
+const app = express();
+app.use(express.json({ limit: '5mb' }));
+
+app.use((req, res, next) => {
+  res.header('Access-Control-Allow-Origin', '*');
+  res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
+
+function auth(req, res, next) {
+  if (!API_TOKEN) return res.status(500).json({ error: 'API_TOKEN not configured' });
+  const hdr = req.headers.authorization || '';
+  const token = hdr.startsWith('Bearer ') ? hdr.slice(7) : '';
+  if (!token || token !== API_TOKEN) return res.status(401).json({ error: 'Unauthorized' });
+  next();
+}
+
+async function ensureDirs() {
+  await fs.mkdir(WORKSPACES_DIR, { recursive: true });
+  await fs.mkdir(DATA_DIR, { recursive: true });
+  await fs.mkdir(LOGS_DIR, { recursive: true });
+  try {
+    await fs.access(PROJECTS_DB);
+  } catch {
+    await fs.writeFile(PROJECTS_DB, JSON.stringify({ projects: [] }, null, 2));
+  }
+}
+
+async function loadDb() {
+  const raw = await fs.readFile(PROJECTS_DB, 'utf8');
+  return JSON.parse(raw);
+}
+
+async function saveDb(db) {
+  const tmp = `${PROJECTS_DB}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(db, null, 2));
+  await fs.rename(tmp, PROJECTS_DB);
+}
+
+function resolveSafePath(projectId, relPath = '.') {
+  if (!/^[a-zA-Z0-9_-]{4,64}$/.test(projectId)) {
+    throw new Error('Invalid project_id');
+  }
+  const base = path.resolve(WORKSPACES_DIR, projectId);
+  const target = path.resolve(base, relPath);
+  if (target !== base && !target.startsWith(base + path.sep)) {
+    throw new Error('Path traversal blocked');
+  }
+  return { base, target };
+}
+
+async function appendAudit(entry) {
+  const line = JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n';
+  await fs.appendFile(path.join(LOGS_DIR, 'audit.jsonl'), line);
+}
+
+async function runTool(name, args = {}) {
+  switch (name) {
+    case 'create_project': {
+      const id = `proj_${crypto.randomBytes(6).toString('hex')}`;
+      const stack = ['node', 'php', 'fullstack'].includes(args.stack) ? args.stack : 'node';
+      const { base } = resolveSafePath(id, '.');
+      await fs.mkdir(base, { recursive: true });
+      await execFileAsync('git', ['init'], { cwd: base });
+
+      if (stack === 'node' || stack === 'fullstack') {
+        await fs.writeFile(
+          path.join(base, 'package.json'),
+          JSON.stringify({ name: args.name || id, private: true, scripts: { test: 'node -e "console.log(\'ok\')"' } }, null, 2)
+        );
+      }
+      if (stack === 'php' || stack === 'fullstack') {
+        await fs.writeFile(path.join(base, 'index.php'), '<?php echo "ok\\n";\n');
+      }
+
+      const db = await loadDb();
+      const project = { id, name: args.name || id, stack, createdAt: new Date().toISOString() };
+      db.projects.push(project);
+      await saveDb(db);
+      return project;
+    }
+
+    case 'list_projects': {
+      const db = await loadDb();
+      return { projects: db.projects };
+    }
+
+    case 'delete_project': {
+      const { base } = resolveSafePath(args.project_id, '.');
+      await fs.rm(base, { recursive: true, force: true });
+      const db = await loadDb();
+      db.projects = db.projects.filter((p) => p.id !== args.project_id);
+      await saveDb(db);
+      return { deleted: args.project_id };
+    }
+
+    case 'list_files': {
+      const { target } = resolveSafePath(args.project_id, args.path || '.');
+      const entries = await fs.readdir(target, { withFileTypes: true });
+      return {
+        entries: entries.map((e) => ({ name: e.name, type: e.isDirectory() ? 'dir' : 'file' })),
+      };
+    }
+
+    case 'read_file': {
+      const { target } = resolveSafePath(args.project_id, args.path);
+      const content = await fs.readFile(target, 'utf8');
+      return { path: args.path, content };
+    }
+
+    case 'write_file': {
+      const { target } = resolveSafePath(args.project_id, args.path);
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await fs.writeFile(target, String(args.content ?? ''), 'utf8');
+      return { path: args.path, written: true };
+    }
+
+    case 'patch_file': {
+      const { target } = resolveSafePath(args.project_id, args.path);
+      const current = await fs.readFile(target, 'utf8');
+      if (typeof args.search !== 'string' || !current.includes(args.search)) {
+        throw new Error('Search block not found in file');
+      }
+      const updated = current.replace(args.search, String(args.replace ?? ''));
+      await fs.writeFile(target, updated, 'utf8');
+      return { path: args.path, patched: true };
+    }
+
+    case 'exec_ephemeral': {
+      const { base } = resolveSafePath(args.project_id, '.');
+      const hostBase = path.join(HOST_WORKSPACES_DIR, args.project_id);
+      const timeoutMs = Math.min(Math.max(Number(args.timeout_ms || 30000), 1000), 120000);
+      const cmd = String(args.command || '').trim();
+      if (!cmd) throw new Error('command is required');
+
+      const dockerArgs = [
+        'run',
+        '--rm',
+        '--network=none',
+        '--memory=1g',
+        '--cpus=1.5',
+        '--pids-limit=128',
+        '-v', `${hostBase}:/workspace`,
+        '-w', '/workspace',
+        SANDBOX_IMAGE,
+        'sh',
+        '-lc',
+        cmd,
+      ];
+
+      let stdout = '';
+      let stderr = '';
+      let exitCode = 0;
+
+      try {
+        const res = await execFileAsync('docker', dockerArgs, { timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024 });
+        stdout = res.stdout;
+        stderr = res.stderr;
+      } catch (err) {
+        stdout = err.stdout || '';
+        stderr = err.stderr || err.message || 'Execution failed';
+        exitCode = typeof err.code === 'number' ? err.code : 1;
+      }
+
+      const logEntry = { ts: new Date().toISOString(), project_id: args.project_id, cmd, exitCode, stdout, stderr };
+      await fs.appendFile(path.join(LOGS_DIR, `${args.project_id}.log`), JSON.stringify(logEntry) + '\n');
+      return { exitCode, stdout, stderr };
+    }
+
+    case 'get_logs': {
+      const { project_id } = args;
+      resolveSafePath(project_id, '.');
+      const lines = Math.min(Math.max(Number(args.lines || 50), 1), 500);
+      const logPath = path.join(LOGS_DIR, `${project_id}.log`);
+      try {
+        const raw = await fs.readFile(logPath, 'utf8');
+        const arr = raw.trim().split('\n').filter(Boolean).slice(-lines);
+        return { entries: arr.map((l) => JSON.parse(l)) };
+      } catch {
+        return { entries: [] };
+      }
+    }
+
+    default:
+      throw new Error(`Unknown tool: ${name}`);
+  }
+}
+
+const TOOL_DEFS = [
+  { name: 'create_project', description: 'Create isolated dev workspace', inputSchema: { type: 'object', properties: { name: { type: 'string' }, stack: { type: 'string', enum: ['node', 'php', 'fullstack'] } } } },
+  { name: 'list_projects', description: 'List projects', inputSchema: { type: 'object', properties: {} } },
+  { name: 'delete_project', description: 'Delete project workspace', inputSchema: { type: 'object', properties: { project_id: { type: 'string' } }, required: ['project_id'] } },
+  { name: 'list_files', description: 'List files in project', inputSchema: { type: 'object', properties: { project_id: { type: 'string' }, path: { type: 'string' } }, required: ['project_id'] } },
+  { name: 'read_file', description: 'Read file content', inputSchema: { type: 'object', properties: { project_id: { type: 'string' }, path: { type: 'string' } }, required: ['project_id', 'path'] } },
+  { name: 'write_file', description: 'Write file content', inputSchema: { type: 'object', properties: { project_id: { type: 'string' }, path: { type: 'string' }, content: { type: 'string' } }, required: ['project_id', 'path', 'content'] } },
+  { name: 'patch_file', description: 'Replace text block in file', inputSchema: { type: 'object', properties: { project_id: { type: 'string' }, path: { type: 'string' }, search: { type: 'string' }, replace: { type: 'string' } }, required: ['project_id', 'path', 'search', 'replace'] } },
+  { name: 'exec_ephemeral', description: 'Run command inside isolated Docker sandbox', inputSchema: { type: 'object', properties: { project_id: { type: 'string' }, command: { type: 'string' }, timeout_ms: { type: 'number' } }, required: ['project_id', 'command'] } },
+  { name: 'get_logs', description: 'Read execution error/output logs', inputSchema: { type: 'object', properties: { project_id: { type: 'string' }, lines: { type: 'number' } }, required: ['project_id'] } },
+];
+
+app.get('/health', (_req, res) => res.json({ ok: true }));
+
+app.post('/api/tools/:name', auth, async (req, res) => {
+  try {
+    const result = await runTool(req.params.name, req.body || {});
+    await appendAudit({ tool: req.params.name, ok: true });
+    res.json({ ok: true, result });
+  } catch (err) {
+    await appendAudit({ tool: req.params.name, ok: false, error: err.message });
+    res.status(400).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/mcp', auth, async (req, res) => {
+  const { id, method, params } = req.body || {};
+  try {
+    if (method === 'initialize') {
+      return res.json({ jsonrpc: '2.0', id, result: { protocolVersion: '2024-11-05', serverInfo: { name: 'ai-dev-sandbox', version: '1.0.0' }, capabilities: { tools: {} } } });
+    }
+    if (method === 'tools/list') {
+      return res.json({ jsonrpc: '2.0', id, result: { tools: TOOL_DEFS } });
+    }
+    if (method === 'tools/call') {
+      const data = await runTool(params?.name, params?.arguments || {});
+      await appendAudit({ mcp_tool: params?.name, ok: true });
+      return res.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(data) }] } });
+    }
+    return res.status(400).json({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found' } });
+  } catch (err) {
+    await appendAudit({ mcp_method: method, ok: false, error: err.message });
+    return res.json({ jsonrpc: '2.0', id, error: { code: -32000, message: err.message } });
+  }
+});
+
+await ensureDirs();
+app.listen(PORT, () => console.log(`control-plane listening on :${PORT}`));
