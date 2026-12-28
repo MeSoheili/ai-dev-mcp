@@ -157,7 +157,7 @@ test('Phase 6: cache/log management and get_system_stats', async () => {
   await runTool('get_dependency_graph', { project_id: proj.id });
 
   const stats = await runTool('get_system_stats', {});
-  assert.equal(stats.version, '1.6.1');
+  assert.equal(stats.version, '1.7.0');
   assert.ok(stats.l1_cache_projects >= 1);
 
   const cleared = await runTool('clear_cache', { project_id: proj.id });
@@ -208,6 +208,37 @@ test('Phase 6.1: dynamic encrypted secret vault (set, list, delete)', async () =
 
   const delRes = await runTool('secret_delete', { key: 'GITHUB_TOKEN', project_id: proj.id });
   assert.equal(delRes.deleted, true);
+
+  await runTool('delete_project', { project_id: proj.id });
+});
+
+test('Phase 7: domain_manage assigns, lists, retrieves, and removes preview-<name>.jkey.ir', async () => {
+  const proj = await runTool('create_project', { name: 'vite-preview', stack: 'node' });
+
+  const assigned = await runTool('domain_manage', {
+    op: 'assign',
+    project_id: proj.id,
+    subdomain: 'my-vite-app',
+    publish_dir: 'dist',
+  });
+  assert.equal(assigned.assigned, true);
+  assert.equal(assigned.subdomain, 'my-vite-app');
+  assert.equal(assigned.url, 'https://preview-my-vite-app.jkey.ir');
+
+  const listRes = await runTool('domain_manage', { op: 'list' });
+  assert.ok(listRes.domains.some((d) => d.project_id === proj.id && d.fqdn === 'preview-my-vite-app.jkey.ir'));
+
+  const info = await runTool('domain_manage', { op: 'get_url', project_id: proj.id });
+  assert.equal(info.assigned, true);
+
+  await assert.rejects(
+    () => runTool('domain_manage', { op: 'assign', project_id: proj.id, subdomain: 'INVALID_SUB!' }),
+    /Invalid subdomain/
+  );
+
+  const removed = await runTool('domain_manage', { op: 'remove', project_id: proj.id });
+  assert.equal(removed.removed, true);
+  assert.equal(removed.previous_subdomain, 'my-vite-app');
 
   await runTool('delete_project', { project_id: proj.id });
 });

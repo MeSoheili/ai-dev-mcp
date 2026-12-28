@@ -1,8 +1,25 @@
 jkey.ir, api.jkey.ir {
     tls /etc/caddy/certs/origin.pem /etc/caddy/certs/origin.key
+
     @api host api.jkey.ir
     handle @api {
         reverse_proxy control-plane:3000
     }
+
+    respond "AI Dev Sandbox Ready" 200
+}
+
+# Single-level wildcard matching Cloudflare *.jkey.ir (orange cloud Proxied safe)
+*.jkey.ir {
+    tls /etc/caddy/certs/origin.pem /etc/caddy/certs/origin.key
+
+    @preview header_regexp preview Host ^preview-[a-z0-9-]+\.jkey\.ir$
+    handle @preview {
+        reverse_proxy control-plane:3000 {
+            rewrite /internal/preview{uri}
+            header_up X-Forwarded-Host {host}
+        }
+    }
+
     respond "AI Dev Sandbox Ready" 200
 }

@@ -8,7 +8,8 @@ import { promisify } from 'util';
 import { fileURLToPath } from 'url';
 
 const execFileAsync = promisify(execFile);
-const SERVER_VERSION = '1.6.1';
+
+const SERVER_VERSION = '1.7.0';
 const PORT = Number(process.env.PORT || 3000);
 const WORKSPACES_DIR = process.env.WORKSPACES_DIR || '/workspaces';
 const HOST_WORKSPACES_DIR = process.env.HOST_WORKSPACES_DIR || '/srv/ai-dev/workspaces';
@@ -17,6 +18,8 @@ const CACHE_DIR = path.join(DATA_DIR, 'cache');
 const LOGS_DIR = process.env.LOGS_DIR || '/logs';
 const API_TOKEN = process.env.API_TOKEN || '';
 const SANDBOX_IMAGE = process.env.SANDBOX_IMAGE || 'ai-sandbox:latest';
+const PREVIEW_ROOT_DOMAIN = (process.env.PREVIEW_ROOT_DOMAIN || 'jkey.ir').toLowerCase();
+const PREVIEW_SUBDOMAIN_PREFIX = (process.env.PREVIEW_SUBDOMAIN_PREFIX || 'preview-').toLowerCase();
 const PROJECTS_DB = path.join(DATA_DIR, 'projects.json');
 const SECRETS_DB = path.join(DATA_DIR, 'secrets.enc.json');
 const MEMORY_REL_PATH = path.join('.ai', 'context.md');
@@ -505,6 +508,40 @@ async function getSecretValue(keyName, projectId = null) {
     null;
   if (!enc) return null;
   return decryptSecret(enc);
+}
+
+// --- Phase 7: Single-Level Wildcard Preview Domain Helpers (preview-<name>.jkey.ir) ---
+const SAFE_SUBDOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,50}[a-z0-9])?$/;
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+export function normalizeSubdomain(input) {
+  let sub = String(input || '').trim().toLowerCase();
+  if (sub.startsWith(PREVIEW_SUBDOMAIN_PREFIX)) {
+    sub = sub.slice(PREVIEW_SUBDOMAIN_PREFIX.length);
+  }
+  if (!SAFE_SUBDOMAIN_RE.test(sub)) {
+    throw new Error('Invalid subdomain name (use lowercase letters, numbers, and hyphens)');
+  }
+  return sub;
+}
+
+export function buildPreviewFqdn(name) {
+  return `${PREVIEW_SUBDOMAIN_PREFIX}${name}.${PREVIEW_ROOT_DOMAIN}`;
 }
 
 // --- Auth & Safe Helpers ---
@@ -1166,6 +1203,95 @@ export async function runTool(name, args = {}) {
       return { deleted: true, key: keyName, scope: projectId ? `project:${projectId}` : 'global' };
     }
 
+    // --- Phase 7: Single-Level Wildcard Preview Management (preview-<name>.jkey.ir) ---
+    case 'domain_manage': {
+      const op = String(args.op || '').trim();
+      const db = await loadDb();
+
+      switch (op) {
+        case 'list': {
+          return {
+            pattern: `${PREVIEW_SUBDOMAIN_PREFIX}<name>.${PREVIEW_ROOT_DOMAIN}`,
+            domains: db.projects
+              .filter((p) => p.subdomain)
+              .map((p) => {
+                const fqdn = buildPreviewFqdn(p.subdomain);
+                return {
+                  project_id: p.id,
+                  name: p.name,
+                  subdomain: p.subdomain,
+                  fqdn,
+                  url: `https://${fqdn}`,
+                  publish_dir: p.publish_dir || 'dist',
+                };
+              }),
+          };
+        }
+
+        case 'assign': {
+          const { project_id } = args;
+          resolveSafePath(project_id, '.');
+          const project = db.projects.find((p) => p.id === project_id);
+          if (!project) throw new Error(`Project not found: ${project_id}`);
+
+          const subdomain = normalizeSubdomain(args.subdomain || project_id.replace(/_/g, '-'));
+          const conflict = db.projects.find((p) => p.subdomain === subdomain && p.id !== project_id);
+          if (conflict) throw new Error(`Subdomain already assigned to project ${conflict.id}`);
+
+          const publishDir = String(args.publish_dir || 'dist').replace(/^\/+|\/+$/g, '') || 'dist';
+          resolveSafePath(project_id, publishDir);
+
+          project.subdomain = subdomain;
+          project.publish_dir = publishDir;
+          await saveDb(db);
+
+          const fqdn = buildPreviewFqdn(subdomain);
+          return {
+            assigned: true,
+            project_id,
+            subdomain,
+            fqdn,
+            url: `https://${fqdn}`,
+            publish_dir: publishDir,
+          };
+        }
+
+        case 'get_url': {
+          const { project_id } = args;
+          resolveSafePath(project_id, '.');
+          const project = db.projects.find((p) => p.id === project_id);
+          if (!project) throw new Error(`Project not found: ${project_id}`);
+          if (!project.subdomain) {
+            return { project_id, assigned: false, url: null };
+          }
+          const fqdn = buildPreviewFqdn(project.subdomain);
+          return {
+            project_id,
+            assigned: true,
+            subdomain: project.subdomain,
+            fqdn,
+            url: `https://${fqdn}`,
+            publish_dir: project.publish_dir || 'dist',
+          };
+        }
+
+        case 'remove': {
+          const { project_id } = args;
+          resolveSafePath(project_id, '.');
+          const project = db.projects.find((p) => p.id === project_id);
+          if (!project) throw new Error(`Project not found: ${project_id}`);
+          const old = project.subdomain || null;
+          delete project.subdomain;
+          delete project.publish_dir;
+          await saveDb(db);
+          return { removed: true, project_id, previous_subdomain: old };
+        }
+
+        default:
+          throw new Error(`Unsupported domain_manage op: ${op}`);
+      }
+    }
+
     default:
       throw new Error(`Unknown tool: ${name}`);
   }
@@ -1476,10 +1602,65 @@ export const TOOL_DEFS = [
       required: ['key'],
     },
   },
+  {
+    name: 'domain_manage',
+    description: 'Manage single-level preview subdomains for projects (preview-<name>.jkey.ir) without reloading Caddy',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        op: { type: 'string', enum: ['assign', 'list', 'get_url', 'remove'] },
+        project_id: { type: 'string' },
+        subdomain: { type: 'string', description: 'Project slug (e.g. my-app -> preview-my-app.jkey.ir)' },
+        publish_dir: { type: 'string', description: 'Output directory to serve (default: dist)' },
+      },
+      required: ['op'],
+    },
+  },
 ];
 
 // --- HTTP Routes ---
 app.get('/health', (_req, res) => res.json({ ok: true, version: SERVER_VERSION }));
+
+// Single-level preview static server (called by Caddy for preview-<name>.jkey.ir)
+app.get('/internal/preview/*', async (req, res) => {
+  try {
+    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(':')[0].toLowerCase();
+    const suffix = `.${PREVIEW_ROOT_DOMAIN}`;
+    if (!rawHost.endsWith(suffix)) {
+      return res.status(404).send('Preview domain not matched');
+    }
+    const label = rawHost.slice(0, -suffix.length);
+    if (!label.startsWith(PREVIEW_SUBDOMAIN_PREFIX)) {
+      return res.status(404).send('Preview prefix not matched');
+    }
+    const subdomain = label.slice(PREVIEW_SUBDOMAIN_PREFIX.length);
+    const db = await loadDb();
+    const project = db.projects.find((p) => p.subdomain === subdomain);
+    if (!project) {
+      return res.status(404).send(`No project assigned to ${rawHost}`);
+    }
+
+    const publishDir = project.publish_dir || 'dist';
+    const reqPath = decodeURIComponent(req.params[0] || '').replace(/^\/+/, '');
+    const { base: distBase, target } = resolveSafePath(project.id, path.join(publishDir, reqPath || 'index.html'));
+
+    let fileToServe = target;
+    try {
+      const stat = await fs.stat(fileToServe);
+      if (stat.isDirectory()) fileToServe = path.join(fileToServe, 'index.html');
+    } catch {
+      const resolvedFallback = resolveSafePath(project.id, path.join(publishDir, 'index.html'));
+      fileToServe = resolvedFallback.target;
+    }
+
+    const ext = path.extname(fileToServe).toLowerCase();
+    const content = await fs.readFile(fileToServe);
+    res.setHeader('Content-Type', MIME_TYPES[ext] || 'application/octet-stream');
+    return res.send(content);
+  } catch {
+    return res.status(404).send('Preview asset not found');
+  }
+});
 
 app.post('/api/tools/:name', auth, rateLimitMiddleware, async (req, res) => {
   try {
