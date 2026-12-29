@@ -1,6 +1,8 @@
 import express from 'express';
 import fs from 'fs/promises';
 import { lstatSync, realpathSync } from 'fs';
+import { randomBytes as jobBytes } from 'crypto';
+import { spawn } from 'child_process';
 import path from 'path';
 import crypto from 'crypto';
 import v8 from 'v8';
@@ -13,7 +15,7 @@ import { fileURLToPath } from 'url';
 
 const execFileAsync = promisify(execFile);
 
-const SERVER_VERSION = '1.9.0';
+const SERVER_VERSION = '2.0.0';
 const PORT = Number(process.env.PORT || 3000);
 const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || 'https://api.jkey.ir').replace(/\/+$/, '');
 const OAUTH_CLIENT_ID = process.env.OAUTH_CLIENT_ID || 'ai-dev-sandbox';
@@ -24,7 +26,7 @@ const DATA_DIR = process.env.DATA_DIR || '/data';
 const CACHE_DIR = path.join(DATA_DIR, 'cache');
 const LOGS_DIR = process.env.LOGS_DIR || '/logs';
 const API_TOKEN = process.env.API_TOKEN || '';
-const SANDBOX_IMAGE = process.env.SANDBOX_IMAGE || 'ai-sandbox:latest';
+let SANDBOX_IMAGE = process.env.SANDBOX_IMAGE || 'ai-sandbox:latest';
 const PREVIEW_ROOT_DOMAIN = (process.env.PREVIEW_ROOT_DOMAIN || 'jkey.ir').toLowerCase();
 const PREVIEW_SUBDOMAIN_PREFIX = (process.env.PREVIEW_SUBDOMAIN_PREFIX || 'preview-').toLowerCase();
 const PROJECTS_DB = path.join(DATA_DIR, 'projects.json');
@@ -92,12 +94,183 @@ export function summarizeResponse(res, body, args = {}) {
   return out;
 }
 
+// Commands run as detached jobs so no HTTP request outlives the proxy timeout (~100s).
+const MAX_WAIT_MS = Math.min(Number(process.env.EXEC_WAIT_MS) || 45000, 80000);
+
+async function waitForJob(jobId, raw) {
+  let exitCode;
+  try {
+    exitCode = Number((await docker(['wait', jobId], MAX_WAIT_MS)).stdout.trim());
+  } catch (err) {
+    if (!err.killed) throw err;
+  }
+  const [info] = JSON.parse((await docker(['inspect', jobId])).stdout);
+  const projectId = info.Config.Labels['aidev.project'];
+  const logs = await docker(['logs', '--tail', '2000', jobId]);
+  if (exitCode === undefined) {
+    return {
+      running: true,
+      job_id: jobId,
+      next: 'Call exec_status with this job_id until running is false. Do not rerun the command.',
+      output: compressOutput(logs.stdout + logs.stderr, { headLines: 5, tailLines: 15, maxChars: 1500 }),
+    };
+  }
+  const entry = { ts: new Date().toISOString(), project_id: projectId, cmd: info.Config.Cmd.at(-1), exitCode, stdout: logs.stdout, stderr: logs.stderr };
+  await fs.appendFile(path.join(LOGS_DIR, `${projectId}.log`), JSON.stringify(entry) + '\n');
+  await docker(['rm', '-f', jobId]).catch(() => {});
+  return {
+    running: false,
+    exitCode,
+    stdout: compressOutput(logs.stdout, { raw }),
+    stderr: compressOutput(logs.stderr, { raw }),
+    compressed: !raw,
+  };
+}
+
+// --- Phase 9: databases, containers, sandbox image ---
+const MIRROR = process.env.IMAGE_MIRROR ?? 'docker-mirror.liara.ir/library/';
+const SANDBOX_V2 = 'aidev-sandbox:2';
+const SANDBOX_DOCKERFILE = `FROM ${MIRROR}node:22-alpine
+RUN apk add --no-cache git openssl libc6-compat python3 make g++ sqlite
+`;
+let sandboxBuild = 'not started';
+
+// Builds in the background; the old image stays in use until this succeeds.
+export async function ensureSandboxImage() {
+  if (process.env.AUTO_BUILD_SANDBOX === '0') return;
+  const use = () => { SANDBOX_IMAGE = SANDBOX_V2; sandboxBuild = 'ready'; };
+  if (await docker(['image', 'inspect', SANDBOX_V2]).then(() => true, () => false)) return use();
+  sandboxBuild = 'building';
+  const child = spawn('docker', ['build', '-t', SANDBOX_V2, '-'], { env: { ...process.env, DOCKER_BUILDKIT: '0' } });
+  let tail = '';
+  const collect = (d) => { tail = (tail + d).slice(-1500); };
+  child.stdout.on('data', collect);
+  child.stderr.on('data', collect);
+  child.on('error', (err) => { sandboxBuild = `failed: ${err.message}`; });
+  child.on('close', (code) => (code === 0 ? use() : (sandboxBuild = `failed: ${tail}`)));
+  child.stdin.on('error', () => {});
+  child.stdin.end(SANDBOX_DOCKERFILE);
+}
+
+const ENGINES = {
+  postgres: { image: 'postgres:17-alpine', dir: '/var/lib/postgresql/data', port: 5432, memory: '512m',
+    env: (pw) => ['POSTGRES_USER=app', 'POSTGRES_DB=app', `POSTGRES_PASSWORD=${pw}`], url: (pw, h) => `postgresql://app:${pw}@${h}:5432/app` },
+  mysql: { image: 'mysql:8.4', dir: '/var/lib/mysql', port: 3306, memory: '768m',
+    env: (pw) => ['MYSQL_USER=app', 'MYSQL_DATABASE=app', `MYSQL_PASSWORD=${pw}`, `MYSQL_ROOT_PASSWORD=${pw}`], url: (pw, h) => `mysql://app:${pw}@${h}:3306/app` },
+  redis: { image: 'redis:7-alpine', dir: '/data', port: 6379, memory: '256m', env: () => [], url: (pw, h) => `redis://:${pw}@${h}:6379` },
+};
+const dbName = (engine, id) => `aidev-db-${engine}-${id}`;
+
+async function projectDbEnv(projectId) {
+  const project = (await loadDb()).projects.find((p) => p.id === projectId);
+  const urls = {};
+  for (const [engine, { password }] of Object.entries(project?.databases || {})) {
+    urls[engine] = ENGINES[engine].url(password, dbName(engine, projectId));
+  }
+  const env = {
+    DATABASE_URL: urls.postgres || urls.mysql || 'file:/workspace/data.db',
+    POSTGRES_URL: urls.postgres,
+    MYSQL_URL: urls.mysql,
+    REDIS_URL: urls.redis,
+  };
+  return Object.entries(env).filter(([, v]) => v).flatMap(([k, v]) => ['-e', `${k}=${v}`]);
+}
+
+const splitArgs = (line) => (line.match(/"[^"]*"|'[^']*'|\S+/g) || []).map((a) => a.replace(/^(["'])(.*)\1$/, '$2'));
+
+async function runDbTool(args) {
+  const { op, engine, project_id: id } = args;
+  resolveSafePath(id, '.');
+  const out = (r) => ({ output: compressOutput(redactSecrets(r.stdout + r.stderr), { raw: Boolean(args.raw), maxChars: 8000 }) });
+
+  if (engine === 'sqlite') {
+    if (op !== 'query') throw new Error('sqlite supports only query (it is a file in the project)');
+    const { base, target } = resolveSafePath(id, args.file || 'data.db');
+    const file = `/workspace/${path.relative(base, target).split(path.sep).join('/')}`;
+    return out(await docker(['run', '--rm', '--network=none', '--memory=256m', '-v', `${path.join(HOST_WORKSPACES_DIR, id)}:/workspace`,
+      SANDBOX_IMAGE, 'sqlite3', '-header', '-column', file, String(args.query || '.tables')]));
+  }
+
+  const spec = ENGINES[engine];
+  if (!spec) throw new Error('engine must be postgres, mysql, redis or sqlite');
+  const db = await loadDb();
+  const project = db.projects.find((p) => p.id === id);
+  if (!project) throw new Error(`Project not found: ${id}`);
+  const name = dbName(engine, id);
+  const saved = project.databases?.[engine];
+
+  if (op === 'create') {
+    const image = MIRROR + spec.image;
+    if (!(await docker(['image', 'inspect', image]).then(() => true, () => false))) {
+      docker(['pull', image], 900000).catch((err) => console.warn('pull failed:', err.stderr || err.message));
+      return { created: false, pulling: image, next: 'Image is downloading. Call create again in a minute.' };
+    }
+    await ensureNetwork();
+    const password = saved?.password || jobBytes(16).toString('hex');
+    await docker(['rm', '-f', name]).catch(() => {});
+    await docker(['run', '-d', '--name', name, '--label', 'aidev=1', '--network', SANDBOX_NETWORK, '--restart', 'unless-stopped',
+      `--memory=${spec.memory}`, '--log-opt', 'max-size=5m', '-v', `${name}:${spec.dir}`,
+      ...spec.env(password).flatMap((e) => ['-e', e]), image,
+      ...(engine === 'redis' ? ['redis-server', '--requirepass', password, '--appendonly', 'yes'] : [])]);
+    project.databases = { ...project.databases, [engine]: { password } };
+    await saveDb(db);
+    return { created: true, host: name, port: spec.port, env: 'DATABASE_URL / POSTGRES_URL / MYSQL_URL / REDIS_URL are injected into new exec and service containers (restart running services)' };
+  }
+  if (!saved) throw new Error(`No ${engine} database for this project. Use op create.`);
+  if (op === 'logs') return out(await docker(['logs', '--tail', '80', name]));
+  if (op === 'remove') {
+    if (!args.delete_data) throw new Error('remove deletes all data; pass delete_data:true to confirm');
+    await docker(['rm', '-f', name]).catch(() => {});
+    await docker(['volume', 'rm', name]);
+    delete project.databases[engine];
+    await saveDb(db);
+    return { removed: true };
+  }
+  if (op !== 'query' && op !== 'status') throw new Error(`Unknown op: ${op}`);
+  const query = op === 'status' ? (engine === 'redis' ? 'PING' : 'SELECT 1') : String(args.query || '').trim();
+  if (!query) throw new Error('query is required');
+  const command = {
+    postgres: ['psql', '-h', '127.0.0.1', '-U', 'app', '-d', 'app', '-v', 'ON_ERROR_STOP=1', '-c', query],
+    mysql: ['mysql', '-h', '127.0.0.1', '-uapp', 'app', '-e', query],
+    redis: ['redis-cli', '--no-auth-warning', ...splitArgs(query)],
+  }[engine];
+  const auth = { postgres: `PGPASSWORD=${saved.password}`, mysql: `MYSQL_PWD=${saved.password}`, redis: `REDISCLI_AUTH=${saved.password}` }[engine];
+  return out(await docker(['exec', '-e', auth, name, ...command]));
+}
+
+async function removeProjectDbs(id) {
+  for (const engine of Object.keys(ENGINES)) {
+    await docker(['rm', '-f', dbName(engine, id)]).catch(() => {});
+    await docker(['volume', 'rm', dbName(engine, id)]).catch(() => {});
+  }
+}
+
+// Only containers created by this server (label aidev=1) can be touched.
+async function runContainerTool({ op, container }) {
+  const list = async () => (await docker(['ps', '-a', '--filter', 'label=aidev=1', '--format', '{{.Names}} | {{.State}} | {{.Status}}'])).stdout.trim();
+  if (op === 'list') return { containers: await list() };
+  if (op === 'prune') {
+    const done = (await list()).split('\n').filter((l) => /^aidev-job-\S+ \| exited/.test(l)).map((l) => l.split(' ')[0]);
+    if (done.length) await docker(['rm', ...done]);
+    return { removed: done };
+  }
+  const commands = { stop: ['stop'], start: ['start'], restart: ['restart'], remove: ['rm', '-f'] };
+  if (!commands[op]) throw new Error(`Unknown op: ${op}`);
+  const name = assertSafeGitRef(container, 'container');
+  const label = (await docker(['inspect', '--format', '{{index .Config.Labels "aidev"}}', name])).stdout.trim();
+  if (label !== '1') throw new Error('Only aidev containers can be managed');
+  await docker([...commands[op], name]);
+  return { done: op, container: name };
+}
+
 async function runServiceTool(name, args) {
   if (name === 'server_monitor') {
     const view = String(args.view || 'overview');
     if (view === 'overview') {
       const disk = await fs.statfs(WORKSPACES_DIR);
       return {
+        sandbox_image: SANDBOX_IMAGE,
+        sandbox_build: compressOutput(sandboxBuild, { maxChars: 800 }),
         load_avg: os.loadavg(),
         cpus: os.cpus().length,
         mem_total_mb: Math.round(os.totalmem() / 1048576),
@@ -138,7 +311,7 @@ async function runServiceTool(name, args) {
       '--restart', port ? 'unless-stopped' : 'no',
       '--memory=1g', '--cpus=1.5', '--pids-limit=256', '--security-opt', 'no-new-privileges',
       '--log-opt', 'max-size=5m', '--log-opt', 'max-file=2',
-      '-e', 'HOST=0.0.0.0', ...(port ? ['-e', `PORT=${port}`] : []),
+      ...(await projectDbEnv(id)), '-e', 'HOST=0.0.0.0', ...(port ? ['-e', `PORT=${port}`] : []),
       '-v', `${path.join(HOST_WORKSPACES_DIR, id)}:/workspace`, '-w', '/workspace',
       SANDBOX_IMAGE, 'sh', '-lc', cmd,
     ]);
@@ -930,6 +1103,7 @@ export async function runTool(name, args = {}) {
     case 'delete_project': {
       const { base } = resolveSafePath(args.project_id, '.');
       await removeService(args.project_id);
+      await removeProjectDbs(args.project_id);
       await fs.rm(base, { recursive: true, force: true });
       clearGraphCache(args.project_id);
       const db = await loadDb();
@@ -1240,52 +1414,48 @@ export async function runTool(name, args = {}) {
 
     case 'exec_ephemeral': {
       resolveSafePath(args.project_id, '.');
-      const hostBase = path.join(HOST_WORKSPACES_DIR, args.project_id);
-      const timeoutMs = Math.min(Math.max(Number(args.timeout_ms || 30000), 1000), 600000);
       const cmd = String(args.command || '').trim();
-      const raw = Boolean(args.raw);
-
       if (!cmd) throw new Error('command is required');
-
-      const dockerArgs = [
-        'run',
-        '--rm',
-        `--network=${args.network === false ? 'none' : SANDBOX_NETWORK}`,
-        '--memory=1g',
-        '--cpus=1.5',
-        '--pids-limit=128',
-        '-v', `${hostBase}:/workspace`,
-        '-w', '/workspace',
-        SANDBOX_IMAGE,
-        'sh',
-        '-lc',
-        cmd,
-      ];
-
+      const seconds = Math.ceil(Math.min(Math.max(Number(args.timeout_ms || 600000), 1000), 1800000) / 1000);
       if (args.network !== false) await ensureNetwork();
-
-      let stdout = '';
-      let stderr = '';
-      let exitCode = 0;
-
-      try {
-        const res = await execFileAsync('docker', dockerArgs, { timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024 });
-        stdout = res.stdout;
-        stderr = res.stderr;
-      } catch (err) {
-        stdout = err.stdout || '';
-        stderr = err.stderr || err.message || 'Execution failed';
-        exitCode = typeof err.code === 'number' ? err.code : 1;
+      // One job per project: parallel installs corrupt node_modules.
+      const busy = (await docker(['ps', '--filter', `label=aidev.project=${args.project_id}`, '--format', '{{.Names}}'])).stdout
+        .split('\n').find((n) => n.startsWith('aidev-job-'));
+      if (busy) {
+        return {
+          started: false,
+          running: true,
+          job_id: busy,
+          message: 'Another job is still running for this project, so this command was NOT started. Wait with exec_status.',
+        };
       }
+      const jobId = `aidev-job-${jobBytes(6).toString('hex')}`;
+      await docker([
+        'run', '-d', '--init', '--name', jobId, '--label', 'aidev=1', '--label', `aidev.project=${args.project_id}`,
+        `--network=${args.network === false ? 'none' : SANDBOX_NETWORK}`,
+        '--memory=1g', '--cpus=1.5', '--pids-limit=256', '--security-opt', 'no-new-privileges',
+        '--log-opt', 'max-size=2m', '--log-opt', 'max-file=1',
+        ...(await projectDbEnv(args.project_id)),
+        '-v', `${path.join(HOST_WORKSPACES_DIR, args.project_id)}:/workspace`, '-w', '/workspace',
+        SANDBOX_IMAGE, 'timeout', String(seconds), 'sh', '-lc', cmd,
+      ]);
+      return waitForJob(jobId, Boolean(args.raw));
+    }
 
-      const logEntry = { ts: new Date().toISOString(), project_id: args.project_id, cmd, exitCode, stdout, stderr };
-      await fs.appendFile(path.join(LOGS_DIR, `${args.project_id}.log`), JSON.stringify(logEntry) + '\n');
-      return {
-        exitCode,
-        stdout: compressOutput(stdout, { raw }),
-        stderr: compressOutput(stderr, { raw }),
-        compressed: !raw,
-      };
+    case 'db_manage':
+      return runDbTool(args);
+
+    case 'container_manage':
+      return runContainerTool(args);
+
+    case 'exec_status': {
+      const jobId = String(args.job_id || '');
+      if (!/^aidev-job-[a-f0-9]{12}$/.test(jobId)) throw new Error('Invalid job_id');
+      if (args.stop) {
+        await docker(['rm', '-f', jobId]);
+        return { stopped: true };
+      }
+      return waitForJob(jobId, Boolean(args.raw));
     }
 
     case 'get_logs': {
@@ -1846,7 +2016,7 @@ export const TOOL_DEFS = [
   },
   {
     name: 'exec_ephemeral',
-    description: 'Run a one-off command in the Docker sandbox (internet on by default; use for npm install, build, test). For servers or jobs over 2 minutes use service_start',
+    description: 'Run a one-off command in the Docker sandbox (internet on by default; use for npm install, build, test). Long commands return running:true and a job_id; poll exec_status. Use service_start for servers',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1857,6 +2027,41 @@ export const TOOL_DEFS = [
         network: { type: 'boolean', description: 'Internet access (default true)' },
       },
       required: ['project_id', 'command'],
+    },
+  },
+  {
+    name: 'exec_status',
+    description: 'Wait for or stop a long exec_ephemeral job',
+    inputSchema: {
+      type: 'object',
+      properties: { job_id: { type: 'string' }, stop: { type: 'boolean' }, raw: { type: 'boolean' } },
+      required: ['job_id'],
+    },
+  },
+  {
+    name: 'db_manage',
+    description: 'Per-project PostgreSQL, MySQL, Redis (containers) and SQLite (file). create, status, query (SQL or redis command), logs, remove',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string' },
+        op: { type: 'string', enum: ['create', 'status', 'query', 'logs', 'remove'] },
+        engine: { type: 'string', enum: ['postgres', 'mysql', 'redis', 'sqlite'] },
+        query: { type: 'string' },
+        file: { type: 'string', description: 'SQLite file (default data.db)' },
+        delete_data: { type: 'boolean' },
+        raw: { type: 'boolean' },
+      },
+      required: ['project_id', 'op', 'engine'],
+    },
+  },
+  {
+    name: 'container_manage',
+    description: 'Manage containers created by this server. prune removes finished jobs',
+    inputSchema: {
+      type: 'object',
+      properties: { op: { type: 'string', enum: ['list', 'stop', 'start', 'restart', 'remove', 'prune'] }, container: { type: 'string' } },
+      required: ['op'],
     },
   },
   {
@@ -2006,7 +2211,7 @@ export const TOOL_DEFS = [
 // TOOL_PROFILE=core advertises only everyday tools (all tools stay callable).
 const CORE_TOOLS = new Set([
   'create_project', 'list_projects', 'read_file', 'read_files', 'write_file', 'write_files', 'patch_file',
-  'list_files', 'search_code', 'exec_ephemeral', 'service_start', 'service_logs', 'http_check',
+  'list_files', 'search_code', 'exec_ephemeral', 'exec_status', 'db_manage', 'container_manage', 'service_start', 'service_logs', 'http_check',
   'domain_manage', 'git_op', 'inspect_tool',
 ]);
 export function listedTools(profile = process.env.TOOL_PROFILE) {
@@ -2240,6 +2445,7 @@ const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPat
 if (isMain) {
   await ensureDirs();
   await loadTokens();
+  ensureSandboxImage().catch((err) => console.warn('sandbox build failed:', err.message));
   await ensureNetwork().catch((err) => console.warn('network setup failed:', err.message));
   const server = app.listen(PORT, () => console.log(`control-plane v${SERVER_VERSION} listening on :${PORT}`));
   server.on('upgrade', proxyUpgrade);
